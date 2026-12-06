@@ -25,7 +25,21 @@ const googleOAuthClient = process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLI
   ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, googleRedirectUri)
   : null
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
-const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null
+//const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null
+
+if (process.env.APP_ENV === 'staging') {
+  if (
+    !process.env.STRIPE_SECRET_KEY?.startsWith('sk_test_') ||
+    !process.env.STRIPE_PUBLISHABLE_KEY?.startsWith('pk_test_')
+  ) {
+    throw new Error(
+      'StayCraft staging requires Stripe test keys'
+    )
+  }
+
+  console.log('[StayCraft] Stripe TEST mode enabled')
+}
+
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET
 
 if (!jwtSecret || jwtSecret.length < 32) {
@@ -229,6 +243,17 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   } catch (error) {
     console.error('Stripe webhook signature failed:', error.message)
     return res.status(400).json({ error: 'Signature Stripe invalide.' })
+  }
+
+  if (
+  process.env.APP_ENV === 'staging' &&
+  event.livemode !== false
+  ) {
+    console.warn('[Stripe] Live event rejected in staging')
+
+    return res.status(400).json({
+      error: 'Live Stripe events are forbidden in staging'
+    })
   }
 
   if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
