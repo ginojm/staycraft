@@ -1,0 +1,190 @@
+
+name: StayCraft - CI/CD Staging
+
+on:
+  push:
+    branches:
+      - develop
+
+  pull_request:
+    branches:
+      - develop
+      - main
+
+permissions:
+  contents: read
+
+concurrency:
+  group: staycraft-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests et compilation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Installer Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          cache: npm
+
+      - name: Installer les dependances
+        run: npm ci
+
+      - name: Executer les tests
+        run: npm test
+
+      - name: Compiler StayCraft
+        run: npm run build
+
+      - name: Audit des dependances de production
+        run: npm audit --omit=dev --audit-level=high
+
+  publish:
+    name: Construction et publication GHCR
+    needs: test
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+
+      - name: Construire l'image Docker
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "ghcr.io/ginojm/staycraft:sha-${GITHUB_SHA}" \
+            .
+
+      - name: Publier dans GHCR
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          IMAGE="ghcr.io/ginojm/staycraft"
+          TAG="${IMAGE}:sha-${GITHUB_SHA}"
+
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              -u "$GITHUB_ACTOR" \
+              --password-stdin
+
+          docker push "$TAG"
+
+          REFERENCE=$(docker image inspect \
+            --format '{{range .RepoDigests}}{{println .}}{{end}}' \
+            "$TAG" |
+            grep -E '^ghcr\.io/ginojm/staycraft@sha256:[a-f0-9]{64}$')
+
+          DIGEST="${REFERENCE##*@}"
+
+          [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          echo "Image publiee : $REFERENCE"
+
+          docker logout ghcr.io
+
+  deploy:
+    name: Deploiement VPS Staging
+    needs: publish
+
+    if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
+
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    permissions: {}
+
+    environment:
+      name: staging
+      url: https://staycraft.demo.ginot-solutions.fr
+
+    env:
+      VPS_HOST: ${{ vars.VPS_HOST }}
+      VPS_PORT: ${{ vars.VPS_PORT }}
+      VPS_USER: ${{ vars.VPS_USER }}
+      VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+      DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
+
+    steps:
+      - name: Configurer SSH
+        env:
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+
+          mkdir -p ~/.ssh
+
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" |
+            tr -d '\r' > ~/.ssh/staycraft_ci
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" |
+            tr -d '\r' > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/staycraft_ci
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Verifier la connexion au VPS
+        run: |
+          ssh \
+            -i ~/.ssh/staycraft_ci \
+            -p "$VPS_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 \
+            "$VPS_USER@$VPS_HOST" check
+
+      - name: Deployer StayCraft
+        run: |
+          set -euo pipefail
+
+          if [[ "$DEPLOY_ENABLED" != "true" ]]; then
+            echo "Image publiee. Deploiement volontairement desactive."
+            exit 0
+          fi
+
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          ssh \
+            -i ~/.ssh/staycraft_ci \
+            -p "$VPS_PORT" \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 \
+            "$VPS_USER@$VPS_HOST" \
+            "deploy $IMAGE_DIGEST"
+
+      - name: Nettoyer la cle SSH
+        if: always()
+        run: rm -f ~/.ssh/staycraft_ci
