@@ -722,7 +722,7 @@ function App() {
     setHostOpen(true)
   }
 
-  const isSuperhost = profile?.email.trim().toLowerCase() === 'foyal.toloman@gmail.com'
+  const isSuperhost = profile?.role === 'superhost' || profile?.role === 'admin'
   const canUseCalendars = isSuperhost || hasHostCalendar
   useEffect(() => {
     let active = true
@@ -858,10 +858,10 @@ function App() {
                 <button onClick={openMessages}>Messages <span>{conversations.reduce((total, conversation) => total + conversation.unread, 0)}</span></button>
                 <div className="menu-divider" />
                 <button onClick={() => { setAccountOpen(false); openHost() }}>Devenir hôte</button>
-                {profile.email.trim().toLowerCase() === 'foyal.toloman@gmail.com' && <button onClick={() => { setAccountOpen(false); openHost() }}>Créer une annonce</button>}
-                {profile.email.trim().toLowerCase() === 'foyal.toloman@gmail.com' && <button onClick={() => { setAccountOpen(false); setManageListingsOpen(true) }}>Gérer les annonces</button>}
+                {isSuperhost && <button onClick={() => { setAccountOpen(false); openHost() }}>Créer une annonce</button>}
+                {isSuperhost && <button onClick={() => { setAccountOpen(false); setManageListingsOpen(true) }}>Gérer les annonces</button>}
                 <div className="menu-divider" />
-                {profile.email.trim().toLowerCase() === 'foyal.toloman@gmail.com' && <button onClick={() => { setAccountOpen(false); setSettingsOpen(true) }}><SettingsIcon size={15} /> Paramètres</button>}
+                {isSuperhost && <button onClick={() => { setAccountOpen(false); setSettingsOpen(true) }}><SettingsIcon size={15} /> Paramètres</button>}
                 </>}
                 {profile ? <div className="menu-divider" /> : <><button onClick={() => { setAuthMode('register'); setPendingHost(false); setAccountOpen(false); setLoginOpen(true) }}>Créer mon compte</button><div className="menu-divider" /></>}
                 {profile
@@ -910,7 +910,7 @@ function App() {
           {view === 'messages' ? <MessagesPanel
             conversations={conversations}
             token={token}
-            isSuperhost={profile?.email.trim().toLowerCase() === 'foyal.toloman@gmail.com'}
+            isSuperhost={isSuperhost}
             onMessageChanged={(conversationId, messageId, body) => setConversations((current) => current.map((conversation) => {
               if (conversation.id !== conversationId) return conversation
               const messages = body === null ? conversation.messages.filter((message) => message.id !== messageId) : conversation.messages.map((message) => message.id === messageId ? { ...message, text: body } : message)

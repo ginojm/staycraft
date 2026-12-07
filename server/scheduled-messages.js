@@ -2,20 +2,22 @@ import { z } from 'zod'
 import { pool } from './db.js'
 import { scheduledMessageHtml } from './message-html.js'
 import { attachmentsSchema, prepareAttachments } from './attachments.js'
+import { enableScheduledMessages, privilegedRoles } from './config.js'
 
 const listingIdsSchema = z.array(z.string().uuid()).min(1).max(200).refine((ids) => new Set(ids).size === ids.length)
 const schema = z.object({ name: z.string().trim().min(1).max(120), body: z.string().trim().min(1).max(4000), event: z.enum(['manual','confirmed','arrival','departure']), hours_before: z.coerce.number().int().min(0).max(720), enabled: z.boolean(), listingIds: listingIdsSchema, attachments: attachmentsSchema })
 const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c])
 
 export function registerScheduledMessages(app, auth, admin, route, sanitize) {
-  app.get('/api/admin/scheduled-messages', auth, admin, route(async (_req, res) => {
+  const enabled = (_req, res, next) => enableScheduledMessages ? next() : res.status(503).json({ error: 'Les messages programmés sont désactivés dans cet environnement.' })
+  app.get('/api/admin/scheduled-messages', enabled, auth, admin, route(async (_req, res) => {
     const templates = await pool.query(`SELECT t.*, ARRAY(SELECT listing_id FROM scheduled_message_listings WHERE template_id=t.id) AS listing_ids, (SELECT count(*)::int FROM scheduled_message_deliveries d WHERE d.template_id=t.id) AS sent_count FROM scheduled_messages t ORDER BY created_at DESC`)
     const bookings = await pool.query(`SELECT r.id, r.listing_id, l.title, u.full_name, r.check_in FROM reservations r JOIN listings l ON l.id=r.listing_id JOIN users u ON u.id=r.guest_id WHERE r.status='confirmed' ORDER BY r.check_in DESC LIMIT 200`)
     const listings = await pool.query("SELECT id,title,cover_image_url AS image FROM listings WHERE status <> 'archived' ORDER BY title")
     const files = await pool.query('SELECT id,template_id,name,mime,size FROM scheduled_attachments WHERE template_id IS NOT NULL')
     res.json({ templates: templates.rows.map((t) => ({ ...t, attachments:files.rows.filter((a) => a.template_id===t.id), body: scheduledMessageHtml(t.body, sanitize) })), bookings: bookings.rows, listings: listings.rows })
   }))
-  app.post('/api/admin/scheduled-messages', auth, admin, route(async (req, res) => {
+  app.post('/api/admin/scheduled-messages', enabled, auth, admin, route(async (req, res) => {
     const parsed = schema.safeParse(req.body)
     if (!parsed.success) return res.status(400).json({ error: 'Modèle invalide.' })
     const data = parsed.data
@@ -31,7 +33,7 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
     if (!rows[0]) return res.status(400).json({ error: 'Un logement sélectionné est introuvable ou archivé.' })
     res.status(201).json({ template: rows[0] })
   }))
-  app.patch('/api/admin/scheduled-messages/:id', auth, admin, route(async (req, res) => {
+  app.patch('/api/admin/scheduled-messages/:id', enabled, auth, admin, route(async (req, res) => {
     if (req.body.name !== undefined || req.body.body !== undefined || req.body.event !== undefined) {
       const parsed=schema.omit({attachments:true}).extend({body:z.string().trim().min(1).max(5000)}).safeParse(req.body)
       if (!z.string().uuid().safeParse(req.params.id).success || !parsed.success) return res.status(400).json({error:'Modèle invalide.'})
@@ -70,19 +72,19 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
     const result = await pool.query('UPDATE scheduled_messages SET enabled=$2 WHERE id=$1 AND (NOT $2 OR EXISTS (SELECT 1 FROM scheduled_message_listings WHERE template_id=$1)) RETURNING id', [req.params.id,req.body.enabled])
     res.status(result.rowCount ? 200 : 404).json({ updated: !!result.rowCount })
   }))
-  app.delete('/api/admin/scheduled-messages/:id', auth, admin, route(async (req, res) => {
+  app.delete('/api/admin/scheduled-messages/:id', enabled, auth, admin, route(async (req, res) => {
     if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'Identifiant invalide.' })
     await pool.query('DELETE FROM scheduled_messages WHERE id=$1', [req.params.id])
     res.status(204).end()
   }))
-  app.post('/api/admin/scheduled-messages/:id/send', auth, admin, route(async (req, res) => {
+  app.post('/api/admin/scheduled-messages/:id/send', enabled, auth, admin, route(async (req, res) => {
     if (![req.params.id, req.body.reservationId].every((id) => z.string().uuid().safeParse(id).success)) return res.status(400).json({ error: 'Réservation invalide.' })
     const sent = await deliver(req.params.id, req.body.reservationId, sanitize)
     res.status(sent ? 200 : 409).json(sent ? { sent: true } : { error: 'Déjà envoyé à cette réservation ou réservation non éligible.' })
   }))
 
   let running = false
-  app.post('/api/admin/scheduled-messages/:id/attachments', auth, admin, route(async (req,res) => {
+  app.post('/api/admin/scheduled-messages/:id/attachments', enabled, auth, admin, route(async (req,res) => {
     const parsed=attachmentsSchema.safeParse(req.body.attachments)
     if (!z.string().uuid().safeParse(req.params.id).success || !parsed.success || !parsed.data.length) return res.status(400).json({error:'Fichiers invalides.'})
     let files
@@ -98,7 +100,7 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
       await client.query('COMMIT'); res.status(201).json({added:true})
     } catch(error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
   }))
-  app.delete('/api/admin/scheduled-messages/:id/attachments/:attachmentId',auth,admin,route(async(req,res)=>{
+  app.delete('/api/admin/scheduled-messages/:id/attachments/:attachmentId',enabled,auth,admin,route(async(req,res)=>{
     if (![req.params.id,req.params.attachmentId].every((id)=>z.string().uuid().safeParse(id).success)) return res.status(400).json({error:'Identifiant invalide.'})
     await pool.query('UPDATE scheduled_attachments SET template_id=NULL WHERE id=$1 AND template_id=$2',[req.params.attachmentId,req.params.id])
     res.status(204).end()
@@ -106,13 +108,14 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
   app.get('/api/attachments/:id',auth,route(async(req,res)=>{
     if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({error:'Identifiant invalide.'})
     const {rows}=await pool.query(`SELECT a.* FROM scheduled_attachments a WHERE a.id=$1 AND (
-      (a.template_id IS NOT NULL AND EXISTS(SELECT 1 FROM users WHERE id=$2 AND lower(email)='foyal.toloman@gmail.com')) OR
-      EXISTS(SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversation_participants cp ON cp.conversation_id=m.conversation_id WHERE ma.attachment_id=a.id AND cp.user_id=$2))`,[req.params.id,req.userId])
+      (a.template_id IS NOT NULL AND EXISTS(SELECT 1 FROM users WHERE id=$2 AND role = ANY($3::text[]) AND is_active AND email_verified_at IS NOT NULL)) OR
+      EXISTS(SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversation_participants cp ON cp.conversation_id=m.conversation_id WHERE ma.attachment_id=a.id AND cp.user_id=$2))`,[req.params.id,req.userId,[...privilegedRoles]])
     if (!rows[0]) return res.status(404).json({error:'Fichier introuvable.'})
     res.set({'Content-Type':rows[0].mime,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(rows[0].name)}`,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})
     res.send(rows[0].data)
   }))
   const tick = async () => {
+    if (!enableScheduledMessages) return
     if (running) return
     running = true
     try {

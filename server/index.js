@@ -15,8 +15,16 @@ import { pool } from './db.js'
 import { registerScheduledMessages } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
 import { sendBookingConfirmation } from './mail.js'
+import { isStaging, trustedProxy, privilegedRoles, isStripeEventAllowed } from './config.js'
 
 const app = express()
+
+// Configuration du reverse proxy
+if (trustedProxy) {
+  app.set('trust proxy', trustedProxy)
+  console.log('[StayCraft] Trusted reverse proxy configured')
+}
+
 const port = Number(process.env.API_PORT || 3001)
 const jwtSecret = process.env.JWT_SECRET
 const distDirectory = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
@@ -25,9 +33,9 @@ const googleOAuthClient = process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLI
   ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, googleRedirectUri)
   : null
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
-//const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null
+let stripe = null
 
-if (process.env.APP_ENV === 'staging') {
+if (isStaging) {
   if (
     !process.env.STRIPE_SECRET_KEY?.startsWith('sk_test_') ||
     !process.env.STRIPE_PUBLISHABLE_KEY?.startsWith('pk_test_')
@@ -39,6 +47,8 @@ if (process.env.APP_ENV === 'staging') {
 
   console.log('[StayCraft] Stripe TEST mode enabled')
 }
+
+if (process.env.STRIPE_SECRET_KEY) stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
 
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET
 
@@ -179,9 +189,10 @@ async function completeStripeCheckout(session) {
     await client.query(
       `INSERT INTO notifications (user_id, kind, payload)
        SELECT user_id, 'new_message', jsonb_build_object('conversationId', ($2::uuid)::text)
-       FROM conversation_participants WHERE conversation_id = $2::uuid
-         AND (user_id = $1::uuid OR user_id IN (SELECT id FROM users WHERE lower(email) = 'foyal.toloman@gmail.com'))`,
-      [reservation.host_id, conversationId],
+       FROM conversation_participants cp JOIN users recipient ON recipient.id = cp.user_id
+       WHERE cp.conversation_id = $2::uuid
+         AND (cp.user_id = $1::uuid OR (recipient.role = ANY($3::text[]) AND recipient.is_active AND recipient.email_verified_at IS NOT NULL))`,
+      [reservation.host_id, conversationId, [...privilegedRoles]],
     )
     const { rows: paymentRows } = await client.query(
       `INSERT INTO payment_transactions
@@ -246,8 +257,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   }
 
   if (
-  process.env.APP_ENV === 'staging' &&
-  event.livemode !== false
+    !isStripeEventAllowed(event)
   ) {
     console.warn('[Stripe] Live event rejected in staging')
 
@@ -289,7 +299,7 @@ const registerSchema = z.object({
   password: z.string().min(8).max(128),
 })
 const loginSchema = z.object({ email: emailSchema, password: z.string().min(1).max(128) })
-const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active }) => ({
+const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at }) => ({
   id,
   name: full_name,
   firstName: first_name || full_name?.split(' ')[0] || '',
@@ -299,6 +309,8 @@ const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, add
   address: address || '',
   phone: phone || '',
   active: is_active !== false,
+  role: role || 'user',
+  emailVerified: Boolean(email_verified_at),
 })
 const tokenFor = (user) => jwt.sign({ sub: user.id }, jwtSecret, { expiresIn: '7d', issuer: 'foyaltoloman-api' })
 const oauthStateCookieOptions = {
@@ -437,7 +449,7 @@ app.post('/api/auth/register', loginLimiter, validate(registerSchema), asyncRout
   const passwordHash = await bcrypt.hash(password, 12)
   try {
     const { rows } = await pool.query(
-      'INSERT INTO users (full_name, email, password_hash) VALUES ($1, $2, $3) RETURNING id, full_name, email',
+      'INSERT INTO users (full_name, email, password_hash) VALUES ($1, $2, $3) RETURNING id, full_name, email, role, email_verified_at',
       [name, email, passwordHash],
     )
     const user = rows[0]
@@ -450,7 +462,7 @@ app.post('/api/auth/register', loginLimiter, validate(registerSchema), asyncRout
 
 app.post('/api/auth/login', loginLimiter, validate(loginSchema), asyncRoute(async (req, res) => {
   const { email, password } = req.body
-  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, password_hash, avatar_url, address, phone, is_active FROM users WHERE email = $1', [email])
+  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, password_hash, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE email = $1', [email])
   const user = rows[0]
   const passwordMatches = user?.password_hash ? await bcrypt.compare(password, user.password_hash) : false
   if (!passwordMatches) return res.status(401).json({ error: 'Adresse e-mail ou mot de passe incorrect.' })
@@ -459,7 +471,7 @@ app.post('/api/auth/login', loginLimiter, validate(loginSchema), asyncRoute(asyn
 }))
 
 app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
-  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active FROM users WHERE id = $1', [req.userId])
+  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE id = $1', [req.userId])
   if (!rows[0]) return res.status(401).json({ error: 'Compte introuvable.' })
   res.json({ user: safeUser(rows[0]) })
 }))
@@ -482,7 +494,7 @@ app.patch('/api/account', requireAuth, validate(accountSchema), asyncRoute(async
   try {
     const { rows } = await pool.query(
       `UPDATE users SET first_name=$2, last_name=$3, full_name=$4, email=$5, avatar_url=$6, address=$7, phone=$8, updated_at=now()
-       WHERE id=$1 RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active`,
+       WHERE id=$1 RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at`,
       [req.userId, firstName, lastName, `${firstName} ${lastName}`.trim(), email, avatarUrl, address, phone],
     )
     res.json({ user: safeUser(rows[0]) })
@@ -545,7 +557,7 @@ app.get('/api/auth/google/callback', asyncRoute(async (req, res) => {
        SET google_sub = COALESCE(users.google_sub, EXCLUDED.google_sub),
            email_verified_at = COALESCE(users.email_verified_at, EXCLUDED.email_verified_at)
        WHERE users.google_sub IS NULL OR users.google_sub = EXCLUDED.google_sub
-       RETURNING id, full_name, email`,
+       RETURNING id, full_name, email, role, email_verified_at`,
       [fullName, email, googleUser.sub],
     )
     if (!rows[0]) return res.redirect(googleResultUrl('auth_error', 'google_account_conflict'))
@@ -580,7 +592,7 @@ app.post('/api/auth/google/exchange', loginLimiter, validate(googleCodeSchema), 
   if (!rows[0]) return res.status(401).json({ error: 'Le lien Google a expiré ou a déjà été utilisé.' })
 
   const { rows: users } = await pool.query(
-    'SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active FROM users WHERE id = $1',
+    'SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE id = $1',
     [rows[0].user_id],
   )
   if (!users[0]) return res.status(401).json({ error: 'Compte Google introuvable.' })
@@ -684,7 +696,7 @@ app.get('/api/favorites', requireAuth, asyncRoute(async (req, res) => {
 }))
 
 const requireSuperhost = asyncRoute(async (req, res, next) => {
-  const result = await pool.query("SELECT 1 FROM users WHERE id = $1 AND lower(email) = 'foyal.toloman@gmail.com'", [req.userId])
+  const result = await pool.query("SELECT 1 FROM users WHERE id = $1 AND role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL", [req.userId, [...privilegedRoles]])
   if (!result.rowCount) return res.status(403).json({ error: 'Cette fonction est réservée au superhôte.' })
   next()
 })
@@ -700,7 +712,7 @@ app.get('/api/calendars/access', requireAuth, asyncRoute(async (req, res) => {
 }))
 
 app.get(['/api/admin/calendars', '/api/calendars'], requireAuth, asyncRoute(async (req, res) => {
-  const { rows } = await pool.query("SELECT lower(email) = 'foyal.toloman@gmail.com' AS superhost FROM users WHERE id = $1", [req.userId])
+  const { rows } = await pool.query("SELECT (role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL) AS superhost FROM users WHERE id = $1", [req.userId, [...privilegedRoles]])
   const allListings = rows[0]?.superhost === true
   const [listingResult, reservationResult] = await Promise.all([
     pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id = $2::uuid) GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`, [allListings, req.userId]),

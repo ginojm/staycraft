@@ -35,6 +35,10 @@ services:
       NODE_ENV: production
       NODE_EXTRA_CA_CERTS: /app/server/certs/ctm-root.pem
       API_PORT: 3001
+      APP_ENV: ${APP_ENV:-staging}
+      TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:-}
+      ENABLE_SCHEDULED_MESSAGES: ${ENABLE_SCHEDULED_MESSAGES:-false}
+      ENABLE_PAYOUTS: ${ENABLE_PAYOUTS:-false}
       DATABASE_URL: postgres://${POSTGRES_USER:-foyaltoloman}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-foyaltoloman}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}

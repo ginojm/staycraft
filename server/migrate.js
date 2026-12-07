@@ -28,6 +28,7 @@ const migrationNames = [
   '018_listing_cleaning_fee.sql',
   '019_payouts.sql',
   '020_payout_status.sql',
+  '021_user_roles.sql',
 ]
 
 async function waitForDatabase() {

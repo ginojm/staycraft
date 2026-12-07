@@ -2,7 +2,7 @@ import { useRef, useState, type ChangeEvent, type FormEvent } from 'react'
 import { ArrowRight, UserCircle, X } from 'lucide-react'
 import { apiRequest } from './api'
 
-export type AccountProfile = { id: string; name: string; firstName: string; lastName: string; email: string; avatarUrl: string; address: string; phone: string; active: boolean }
+export type AccountProfile = { id: string; name: string; firstName: string; lastName: string; email: string; avatarUrl: string; address: string; phone: string; active: boolean; role?: 'user' | 'superhost' | 'admin'; emailVerified?: boolean }
 
 export default function AccountSettings({ token, profile, onClose, onSaved }: { token: string; profile: AccountProfile; onClose: () => void; onSaved: (profile: AccountProfile) => void }) {
   const [busy, setBusy] = useState(false)
