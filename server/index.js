@@ -14,7 +14,8 @@ import Stripe from 'stripe'
 import { pool } from './db.js'
 import { registerScheduledMessages } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
-import { sendBookingConfirmation } from './mail.js'
+import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
+import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
 import { isStaging, trustedProxy, privilegedRoles, isStripeEventAllowed } from './config.js'
 
 const app = express()
@@ -291,6 +292,13 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Trop de tentatives. Réessayez dans quelques minutes.' },
 })
+const verificationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Trop de demandes. Réessayez dans quelques minutes.' },
+})
 
 const emailSchema = z.string().trim().email().max(254).transform((value) => value.toLowerCase())
 const registerSchema = z.object({
@@ -313,6 +321,17 @@ const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, add
   emailVerified: Boolean(email_verified_at),
 })
 const tokenFor = (user) => jwt.sign({ sub: user.id }, jwtSecret, { expiresIn: '7d', issuer: 'foyaltoloman-api' })
+
+async function issueVerificationToken(client, user) {
+  const { token, tokenHash } = createVerificationToken()
+  await client.query('DELETE FROM email_verification_tokens WHERE user_id = $1', [user.id])
+  await client.query(
+    `INSERT INTO email_verification_tokens (token_hash, user_id, email, expires_at)
+     VALUES ($1, $2, $3, now() + ($4::text || ' hours')::interval)`,
+    [tokenHash, user.id, user.email, verificationTtlHours],
+  )
+  return token
+}
 const oauthStateCookieOptions = {
   httpOnly: true,
   secure: process.env.NODE_ENV === 'production',
@@ -447,17 +466,27 @@ void expireUnpaidReservations()
 app.post('/api/auth/register', loginLimiter, validate(registerSchema), asyncRoute(async (req, res) => {
   const { name, email, password } = req.body
   const passwordHash = await bcrypt.hash(password, 12)
+  const client = await pool.connect()
+  let user
+  let verificationToken
   try {
-    const { rows } = await pool.query(
+    await client.query('BEGIN')
+    const { rows } = await client.query(
       'INSERT INTO users (full_name, email, password_hash) VALUES ($1, $2, $3) RETURNING id, full_name, email, role, email_verified_at',
       [name, email, passwordHash],
     )
-    const user = rows[0]
-    res.status(201).json({ user: safeUser(user), token: tokenFor(user) })
+    user = rows[0]
+    verificationToken = await issueVerificationToken(client, user)
+    await client.query('COMMIT')
   } catch (error) {
+    await client.query('ROLLBACK')
     if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail possède déjà un compte.' })
     throw error
+  } finally {
+    client.release()
   }
+  try { await sendEmailVerification({ to: user.email, name: user.full_name, token: verificationToken }) } catch (error) { console.error('Email verification delivery failed:', error.message) }
+  res.status(201).json({ user: safeUser(user), token: tokenFor(user), verificationPending: true })
 }))
 
 app.post('/api/auth/login', loginLimiter, validate(loginSchema), asyncRoute(async (req, res) => {
@@ -476,6 +505,60 @@ app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
   res.json({ user: safeUser(rows[0]) })
 }))
 
+const verificationSchema = z.object({ token: z.string().min(40).max(128) })
+app.post('/api/auth/verify-email', verificationLimiter, validate(verificationSchema), asyncRoute(async (req, res) => {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const { rows } = await client.query(
+      `UPDATE email_verification_tokens SET consumed_at = now()
+       WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+       RETURNING user_id, email`,
+      [hashVerificationToken(req.body.token)],
+    )
+    if (!rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Le lien de vérification est invalide, expiré ou a déjà été utilisé.' }) }
+    const result = await client.query(
+      `UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()), updated_at = now()
+       WHERE id = $1 AND email = $2
+       RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at`,
+      [rows[0].user_id, rows[0].email],
+    )
+    if (!result.rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Le lien de vérification est invalide pour cette adresse e-mail.' }) }
+    await client.query('DELETE FROM email_verification_tokens WHERE user_id = $1 AND consumed_at IS NULL', [rows[0].user_id])
+    await client.query('COMMIT')
+    return res.json({ user: safeUser(result.rows[0]), verified: true })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally { client.release() }
+}))
+
+app.post('/api/auth/resend-verification', verificationLimiter, requireAuth, asyncRoute(async (req, res) => {
+  const client = await pool.connect()
+  let user
+  let verificationToken
+  try {
+    await client.query('BEGIN')
+    const result = await client.query(
+      `SELECT id, full_name, email, email_verified_at, created_at
+       FROM users WHERE id = $1 FOR UPDATE`, [req.userId],
+    )
+    user = result.rows[0]
+    if (!user || user.email_verified_at) { await client.query('COMMIT'); return res.json({ accepted: true }) }
+    const recent = await client.query(
+      `SELECT 1 FROM email_verification_tokens WHERE user_id = $1 AND created_at > now() - ($2::text || ' seconds')::interval LIMIT 1`,
+      [user.id, verificationResendCooldownSeconds],
+    )
+    if (recent.rowCount) { await client.query('COMMIT'); return res.json({ accepted: true }) }
+    verificationToken = await issueVerificationToken(client, user)
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK'); throw error
+  } finally { client.release() }
+  try { await sendEmailVerification({ to: user.email, name: user.full_name, token: verificationToken }) } catch (error) { console.error('Email verification delivery failed:', error.message) }
+  res.json({ accepted: true })
+}))
+
 const accountSchema = z.object({
   firstName: z.string().trim().min(1).max(80),
   lastName: z.string().trim().min(1).max(80),
@@ -491,17 +574,32 @@ const accountSchema = z.object({
 
 app.patch('/api/account', requireAuth, validate(accountSchema), asyncRoute(async (req, res) => {
   const { firstName, lastName, email, avatarUrl, address, phone } = req.body
+  const client = await pool.connect()
+  let user
+  let verificationToken
   try {
-    const { rows } = await pool.query(
-      `UPDATE users SET first_name=$2, last_name=$3, full_name=$4, email=$5, avatar_url=$6, address=$7, phone=$8, updated_at=now()
+    await client.query('BEGIN')
+    const current = await client.query('SELECT email FROM users WHERE id = $1 FOR UPDATE', [req.userId])
+    if (!current.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Compte introuvable.' }) }
+    const emailChanged = current.rows[0].email !== email
+    const result = await client.query(
+      `UPDATE users SET first_name=$2, last_name=$3, full_name=$4, email=$5, avatar_url=$6, address=$7, phone=$8,
+       email_verified_at = CASE WHEN $9::boolean THEN NULL ELSE email_verified_at END, updated_at=now()
        WHERE id=$1 RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at`,
-      [req.userId, firstName, lastName, `${firstName} ${lastName}`.trim(), email, avatarUrl, address, phone],
+      [req.userId, firstName, lastName, `${firstName} ${lastName}`.trim(), email, avatarUrl, address, phone, emailChanged],
     )
-    res.json({ user: safeUser(rows[0]) })
+    user = result.rows[0]
+    if (emailChanged) verificationToken = await issueVerificationToken(client, user)
+    await client.query('COMMIT')
   } catch (error) {
+    await client.query('ROLLBACK')
     if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail possède déjà un compte.' })
     throw error
+  } finally { client.release() }
+  if (verificationToken) {
+    try { await sendEmailVerification({ to: user.email, name: user.full_name, token: verificationToken }) } catch (error) { console.error('Email verification delivery failed:', error.message) }
   }
+  res.json({ user: safeUser(user), verificationPending: Boolean(verificationToken) })
 }))
 
 app.get('/api/auth/providers', (_req, res) => {

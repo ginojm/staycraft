@@ -826,6 +826,15 @@ main { flex: 1; width: 100%; }
 .settings-listings em.is-published { background: #edf6ef; color: var(--forest); }
 .account-status { padding: 5px 8px; border-radius: 999px; background: #edf6ef; color: var(--forest); font-size: 10px; font-weight: 700; }
 .account-status.inactive { background: #f5eee8; color: #9c5c35; }
+.account-identity small { display: block; margin-top: 3px; font-size: 10px; }
+.verified-label { color: var(--forest); }
+.unverified-label { color: #9c5c35; }
+.verification-page { min-height: 100vh; display: grid; place-items: center; padding: 28px; background: #f7f5f0; }
+.verification-card { width: min(460px, 100%); padding: 38px; border: 1px solid var(--line); border-radius: 18px; background: #fff; text-align: center; box-shadow: 0 15px 40px rgba(0,0,0,.07); }
+.verification-card h1 { margin: 8px 0; color: var(--ink); font-family: var(--font-family); font-size: 29px; font-weight: 600; }
+.verification-card p:not(.settings-kicker):not(.form-note) { color: var(--muted); line-height: 1.6; }
+.verification-icon { display: grid; place-items: center; width: 58px; height: 58px; margin: 0 auto 15px; border-radius: 50%; background: #edf6ef; color: var(--forest); }
+.verification-card .text-button { margin-top: 15px; }
 .settings-status-button { padding: 7px 9px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--forest); font-size: 10px; font-weight: 700; }
 .settings-user { display: flex; align-items: center; gap: 9px; }
 .settings-user-avatar { display: grid; place-items: center; width: 29px; height: 29px; overflow: hidden; flex: none; border-radius: 50%; background: #f1eee8; color: var(--forest); font-size: 11px; font-weight: 700; }

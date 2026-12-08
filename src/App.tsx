@@ -32,6 +32,7 @@ import Settings from './Settings'
 import MessagingSettings from './MessagingSettings'
 import Attachments, { type Attachment } from './Attachments'
 import AccountSettings, { type AccountProfile } from './AccountSettings'
+import EmailVerification from './EmailVerification'
 import { photoUrl, type Stay } from './data'
 
 type Booking = {
@@ -328,6 +329,8 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false)
   const [confirmationOpen, setConfirmationOpen] = useState(false)
+  const [verificationToken, setVerificationToken] = useState<string>()
+  const [verificationOpen, setVerificationOpen] = useState(false)
   const [toast, setToast] = useState('')
   const [checkIn, setCheckIn] = useState(dateOffset(14))
   const [checkOut, setCheckOut] = useState(dateOffset(17))
@@ -393,6 +396,15 @@ function App() {
         if (active) setToast(error instanceof Error ? error.message : 'Impossible de charger les options du séjour.')
       })
     return () => { active = false }
+  }, [])
+
+  useEffect(() => {
+    const fragment = new URLSearchParams(window.location.hash.slice(1))
+    const token = fragment.get('verify_email')
+    if (!token) return
+    window.history.replaceState(null, '', window.location.pathname + window.location.search)
+    setVerificationToken(token)
+    setVerificationOpen(true)
   }, [])
 
   useEffect(() => {
@@ -761,6 +773,7 @@ function App() {
       setBookings(bookingData.bookings)
       setPendingFavorite(null)
       setLoginOpen(false)
+      if (authMode === 'register') setVerificationOpen(true)
       if (pendingStay) {
         setBookingStay(pendingStay)
         setPendingStay(null)
@@ -820,6 +833,7 @@ function App() {
     setView('stays')
   }
 
+  if (verificationOpen) return <EmailVerification token={verificationToken} sessionToken={token} profile={profile} onVerified={(nextProfile) => { if (nextProfile) setProfile(nextProfile); setVerificationToken(undefined) }} onClose={() => { setVerificationOpen(false); setVerificationToken(undefined) }} />
   if (hostOpen) return <ListingWizard onClose={() => setHostOpen(false)} onPublish={publishStay} toast={toast} />
   if (accountSettingsOpen && profile) return <AccountSettings token={token} profile={profile} onClose={() => setAccountSettingsOpen(false)} onSaved={(nextProfile) => { setProfile(nextProfile); localStorage.setItem('foyaltoloman:profile', JSON.stringify(nextProfile)) }} />
   if (settingsOpen) return <Settings token={token} onClose={() => setSettingsOpen(false)} onManageListings={() => { setSettingsOpen(false); setManageListingsOpen(true) }} />
@@ -849,8 +863,9 @@ function App() {
             </button>
             {accountOpen && (
               <div className="account-menu">
-                {profile ? <div className="account-identity">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : null}<div><strong>{profile.name}</strong><span>{profile.email}</span></div></div> : null}
+                {profile ? <div className="account-identity">{profile.avatarUrl ? <img src={profile.avatarUrl} alt="" /> : null}<div><strong>{profile.name}</strong><span>{profile.email}</span><small className={profile.emailVerified ? 'verified-label' : 'unverified-label'}>{profile.emailVerified ? 'Adresse vérifiée' : 'Adresse non vérifiée'}</small></div></div> : null}
                 {profile && <>
+                {!profile.emailVerified && <button onClick={() => { setAccountOpen(false); setVerificationOpen(true) }}>Vérifier mon adresse</button>}
                 <button onClick={() => { setAccountOpen(false); setAccountSettingsOpen(true) }}>Mon compte</button>
                 <button onClick={openTrips}>Mes voyages <span>{bookings.length}</span></button>
                  {canUseCalendars && <button onClick={() => { setAccountOpen(false); setView('calendars') }}>Calendriers</button>}
