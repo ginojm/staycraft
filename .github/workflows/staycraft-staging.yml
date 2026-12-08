@@ -183,7 +183,8 @@ jobs:
           echo "Cle SSH valide et conforme"
 
 
-            - name: Verifier la connexion au VPS
+      
+      - name: Verifier la connexion au VPS
         run: |
           ssh -vv \
             -i ~/.ssh/staycraft_ci \
@@ -209,6 +210,7 @@ jobs:
           ssh \
             -i ~/.ssh/staycraft_ci \
             -p "$VPS_PORT" \
+            -o IdentityAgent=none \
             -o BatchMode=yes \
             -o IdentitiesOnly=yes \
             -o StrictHostKeyChecking=yes \
@@ -219,4 +221,6 @@ jobs:
 
       - name: Nettoyer la cle SSH
         if: always()
-        run: rm -f ~/.ssh/staycraft_ci
+        run: |
+          rm -f ~/.ssh/staycraft_ci
+          rm -f ~/.ssh/staycraft_ci.pub
