@@ -8,7 +8,20 @@ export function registerPayouts(app, auth, admin, route) {
   const enabled = (_req, res, next) => enablePayouts ? next() : res.status(503).json({ error: 'Les versements sont désactivés dans cet environnement.' })
   app.get('/api/admin/payouts', enabled, auth, admin, route(async (_req, res) => {
     const [payments, listings] = await Promise.all([
-      pool.query("SELECT p.id, p.listing_id AS \"listingId\", to_char(p.paid_on, 'YYYY-MM-DD') AS date, p.amount::float8 AS amount, p.reference, p.note, p.status, l.title FROM payouts p JOIN listings l ON l.id=p.listing_id ORDER BY p.paid_on DESC, p.created_at DESC"),
+      pool.query(`
+        SELECT p.id::text, p.listing_id AS "listingId", to_char(p.paid_on, 'YYYY-MM-DD') AS date,
+               p.amount::float8 AS amount, p.reference, p.note, p.status, l.title
+        FROM payouts p
+        JOIN listings l ON l.id=p.listing_id
+        UNION ALL
+        SELECT ('reservation-' || r.id::text) AS id, r.listing_id AS "listingId",
+               to_char(r.check_out, 'YYYY-MM-DD') AS date, r.total_amount::float8 AS amount,
+               ('reservation-' || r.id::text) AS reference,
+               'Versement estimé après le séjour' AS note, 'scheduled' AS status, l.title
+        FROM reservations r
+        JOIN listings l ON l.id=r.listing_id
+        WHERE r.status='confirmed' AND r.check_out >= CURRENT_DATE AND l.status <> 'archived'
+        ORDER BY date DESC`),
       pool.query("SELECT id, title FROM listings WHERE status <> 'archived' ORDER BY title"),
     ])
     res.json({ payments: payments.rows, listings: listings.rows })

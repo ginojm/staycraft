@@ -59,15 +59,21 @@ export default function Payouts({ token }: { token: string }) {
       setPreview([]); setDraft(empty()); await load(); setNotice(`${entries.length} paiement(s) enregistré(s).`)
     } catch (e) { setError(e instanceof Error ? e.message : 'Enregistrement impossible.') } finally { setBusy(false) }
   }
-  const annual = payments.filter((p) => p.date.startsWith(`${year}-`) && (!listingFilter || p.listingId === listingFilter))
+  const allAnnual = payments.filter((p) => p.date.startsWith(`${year}-`) && (!listingFilter || p.listingId === listingFilter))
+  const annual = allAnnual.filter((p) => (section === 'paid' ? p.status !== 'scheduled' : section === 'upcoming' ? p.status === 'scheduled' : true) && (!month || p.date.slice(5, 7) === month))
   const period = annual.filter((p) => !month || p.date.slice(5, 7) === month)
-  const visible = period.filter((p) => section === 'paid' ? p.status !== 'scheduled' : section === 'upcoming' ? p.status === 'scheduled' : true)
-  const totals = Array.from({ length: 12 }, (_, i) => annual.filter((p) => Number(p.date.slice(5, 7)) === i + 1).reduce((sum, p) => sum + p.amount, 0))
+  const visible = period
   const sum = (rows: Payment[]) => rows.reduce((s, p) => s + p.amount, 0)
   const paidTotal = sum(period.filter((p) => p.status !== 'scheduled'))
   const upcomingTotal = sum(period.filter((p) => p.status === 'scheduled'))
-  const max = Math.max(1, ...totals)
   const monthName = (i: number, short = false) => new Date(year, i, 1).toLocaleDateString('fr-FR', { month: short ? 'short' : 'long' })
+  const chartRows = Array.from({ length: 12 }, (_, index) => ({
+    label: monthName(index, true),
+    entries: annual.filter((p) => Number(p.date.slice(5, 7)) === index + 1 && (!month || p.date.slice(5, 7) === month)),
+  }))
+  const chartTotals = chartRows.map(({ entries }) => sum(entries))
+  const totals = chartTotals
+  const max = Math.max(1, ...chartTotals)
   const title = { performance: 'Performances', upcoming: 'À venir', paid: 'Montant payé', reports: 'Rapports' }[section]
   const report = '\uFEFFdate;logement_id;montant;reference;note;statut\n' + visible.map((p) => [p.date, p.listingId, p.amount.toFixed(2), p.reference, p.note, p.status === 'scheduled' ? 'À venir' : 'Payé'].map((v) => '"' + String(v).replace(/^[=+@-]/, "'$&").replace(/"/g, '""') + '"').join(';')).join('\n')
   return <div className="revenue-layout"><nav className="revenue-navigation" aria-label="Revenus"><h2>Revenus</h2>{([
@@ -77,7 +83,7 @@ export default function Payouts({ token }: { token: string }) {
     <div className="revenue-toolbar"><h3>Récapitulatif</h3><select aria-label="Période" value={month ? 'month' : 'year'} onChange={(e) => setMonth(e.target.value === 'year' ? '' : String(new Date().getMonth() + 1).padStart(2, '0'))}><option value="month">Vue mensuelle</option><option value="year">Vue annuelle</option></select><div className="revenue-year"><button aria-label="Année précédente" onClick={() => setYear(year - 1)}><ChevronLeft size={18} /></button><strong>{year}</strong><button aria-label="Année suivante" onClick={() => setYear(year + 1)}><ChevronRight size={18} /></button></div></div>
     <label className="revenue-property">Logement <select value={listingFilter} onChange={(e) => setListingFilter(e.target.value)}><option value="">Tous les logements</option>{listings.map((l) => <option key={l.id} value={l.id}>{l.title}</option>)}</select></label>
     {loading && <p role="status">Chargement des revenus…</p>}
-    {section === 'performance' && <><div className="revenue-chart" aria-label={`Revenus mensuels ${year}`}><div className="revenue-chart-grid">{[1, .75, .5, .25, 0].map((ratio) => <div key={ratio}><span>{money(max * ratio)}</span></div>)}</div><div className="revenue-bars">{totals.map((total, i) => {
+    {<><div className="revenue-chart" aria-label={`Revenus ${month ? 'mensuels' : 'annuels'} ${year}`}><div className="revenue-chart-grid">{[1, .75, .5, .25, 0].map((ratio) => <div key={ratio}><span>{money(max * ratio)}</span></div>)}</div><div className="revenue-bars">{totals.map((total, i) => {
       const entries = annual.filter((p) => Number(p.date.slice(5, 7)) === i + 1)
       const upcoming = sum(entries.filter((p) => p.status === 'scheduled'))
       const paid = total - upcoming
