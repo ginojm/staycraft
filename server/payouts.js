@@ -6,7 +6,7 @@ const entry = z.object({ listingId: z.string().uuid(), date: z.string().regex(/^
 
 export function registerPayouts(app, auth, admin, route) {
   const enabled = (_req, res, next) => enablePayouts ? next() : res.status(503).json({ error: 'Les versements sont désactivés dans cet environnement.' })
-  app.get('/api/admin/payouts', enabled, auth, admin, route(async (_req, res) => {
+  app.get('/api/admin/payouts', auth, admin, route(async (_req, res) => {
     const [payments, listings] = await Promise.all([
       pool.query(`
         SELECT p.id::text, p.listing_id AS "listingId", to_char(p.paid_on, 'YYYY-MM-DD') AS date,
@@ -24,9 +24,17 @@ export function registerPayouts(app, auth, admin, route) {
         ORDER BY date DESC`),
       pool.query("SELECT id, title FROM listings WHERE status <> 'archived' ORDER BY title"),
     ])
-    res.json({ payments: payments.rows, listings: listings.rows })
+    res.json({ payments: payments.rows, listings: listings.rows, capabilities: { canConfigure: enablePayouts, canSimulate: true, canExecute: enablePayouts } })
   }))
-  app.post('/api/admin/payouts', enabled, auth, admin, route(async (req, res) => {
+  app.post('/api/admin/payouts/simulate', auth, admin, route(async (req, res) => {
+    const parsed = z.object({ payments: z.array(entry).min(1).max(1000) }).safeParse(req.body)
+    if (!parsed.success) return res.status(400).json({ error: 'Paiements invalides : vÃ©rifiez les dates, montants et rÃ©fÃ©rences (1 000 lignes maximum).' })
+    const listingIds = [...new Set(parsed.data.payments.map((payment) => payment.listingId))]
+    const listings = await pool.query("SELECT id FROM listings WHERE id=ANY($1::uuid[]) AND status <> 'archived'", [listingIds])
+    if (listings.rowCount !== listingIds.length) return res.status(400).json({ error: 'Logement introuvable ou archivÃ©.' })
+    res.json({ simulated: true, count: parsed.data.payments.length, total: parsed.data.payments.reduce((sum, payment) => sum + payment.amount, 0), payments: parsed.data.payments })
+  }))
+  app.post('/api/admin/payouts', auth, admin, enabled, route(async (req, res) => {
     const parsed = z.object({ payments: z.array(entry).min(1).max(1000) }).safeParse(req.body)
     if (!parsed.success) return res.status(400).json({ error: 'Paiements invalides : vérifiez les dates, montants et références (1 000 lignes maximum).' })
     const client = await pool.connect()
