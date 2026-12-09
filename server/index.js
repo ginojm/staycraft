@@ -101,19 +101,29 @@ app.get('/api/stripe/config', (_req, res) => {
 async function completeStripeCheckout(session) {
   let reservationId = session.metadata?.reservationId
   const draftId = session.metadata?.draftId
-  if ((!reservationId && !draftId) || session.payment_status !== 'paid') return
+  if (session.payment_status !== 'paid') return
+  if (!reservationId && !draftId) throw new Error(`Stripe paid session ${session.id} has no reservationId or draftId`)
 
   const client = await pool.connect()
   let confirmationEmailPending = false
   let emailData
   try {
     await client.query('BEGIN')
-    if (draftId) {
+    const { rows: existingPayments } = await client.query(
+      `SELECT reservation_id FROM payment_transactions
+       WHERE provider = 'stripe' AND provider_payment_id = $1 AND status = 'paid'
+       FOR UPDATE`,
+      [session.id],
+    )
+    if (existingPayments[0]?.reservation_id) {
+      reservationId = existingPayments[0].reservation_id
+    } else if (draftId) {
       const { rows: drafts } = await client.query('SELECT * FROM checkout_drafts WHERE id = $1 FOR UPDATE', [draftId])
       const draft = drafts[0]
-      if (!draft || draft.stripe_session_id !== session.id) throw new Error('Invalid checkout draft')
+      if (!draft) throw new Error(`Stripe payment ${session.id} has no checkout draft`)
+      if (draft.stripe_session_id !== session.id) throw new Error(`Stripe checkout draft/session mismatch for ${session.id}`)
       const data = draft.payload
-      if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error('Stripe amount mismatch')
+      if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
       reservationId = draft.reservation_id
       if (!reservationId) {
         const result = await client.query(
@@ -145,7 +155,7 @@ async function completeStripeCheckout(session) {
     const reservation = rows[0]
     if (!reservation) {
       await client.query('ROLLBACK')
-      return
+      throw new Error(`Stripe paid session ${session.id} references missing reservation ${reservationId}`)
     }
     if (reservation.status === 'cancelled') {
       await client.query('ROLLBACK')
@@ -217,6 +227,7 @@ async function completeStripeCheckout(session) {
     await client.query('COMMIT')
   } catch (error) {
     await client.query('ROLLBACK')
+    console.error('[Stripe] checkout reconciliation failed', JSON.stringify({ sessionId: session.id, eventPaymentIntent: session.payment_intent?.id ?? session.payment_intent ?? null, draftId: draftId ?? null, reservationId: reservationId ?? null, message: error.message }))
     if (draftId && error.code === '23P01' && session.payment_intent) {
       await stripe.refunds.create({ payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id }, { idempotencyKey: `unavailable:${session.id}` })
     }

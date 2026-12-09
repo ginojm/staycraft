@@ -7,6 +7,7 @@ import Attachments, { attachmentAccept, readAttachments, type Attachment } from 
 type Template = { id: string; name: string; body: string; event: string; hours_before: number; enabled: boolean; sent_count: number; listing_ids: string[]; attachments: Attachment[] }
 type Listing = { id: string; title: string; image: string }
 type Booking = { id: string; listing_id: string; title: string; full_name: string; check_in: string }
+type Capabilities = { canConfigure: boolean; canPreview: boolean; canExecute: boolean }
 const events: Record<string,string> = { manual: 'Manuel uniquement', confirmed: 'Réservation confirmée', arrival: 'Avant l’arrivée', departure: 'Avant le départ' }
 
 function ListingSelection({ listings, selected = [] }: { listings: Listing[]; selected?: string[] }) {
@@ -18,6 +19,7 @@ export default function ScheduledMessages({ token }: { token: string }) {
   const [templates, setTemplates] = useState<Template[]>([])
   const [bookings, setBookings] = useState<Booking[]>([])
   const [listings, setListings] = useState<Listing[]>([])
+  const [capabilities, setCapabilities] = useState<Capabilities>({ canConfigure: true, canPreview: true, canExecute: true })
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -27,10 +29,11 @@ export default function ScheduledMessages({ token }: { token: string }) {
   const editorRef = useRef<HTMLFormElement>(null)
   const [reservationId, setReservationId] = useState('')
   const load = async () => {
-    const data = await apiRequest<{ templates: Template[]; bookings: Booking[]; listings: Listing[] }>('/admin/scheduled-messages', token)
-    setTemplates(data.templates); setBookings(data.bookings); setListings(data.listings)
+    const data = await apiRequest<{ templates: Template[]; bookings: Booking[]; listings: Listing[]; capabilities: Capabilities }>('/admin/scheduled-messages', token)
+    setTemplates(data.templates); setBookings(data.bookings); setListings(data.listings); setCapabilities(data.capabilities)
   }
   useEffect(() => { void load().catch((e: Error) => setError(e.message)).finally(() => setLoading(false)) }, [token])
+  useEffect(() => { if (!capabilities.canExecute) setNotice('Staging : consultation, configuration et prévisualisation disponibles ; envois réels désactivés.') }, [capabilities.canExecute])
   const action = async (operation: () => Promise<void>, success: string) => {
     if (busy) return
     setBusy(true); setError(''); setNotice('')
@@ -48,7 +51,7 @@ export default function ScheduledMessages({ token }: { token: string }) {
     }, editing ? 'Modèle modifié. Les messages déjà envoyés sont conservés.' : 'Modèle créé.')
   }
   return <section className="settings-section"><div className="settings-section-heading"><div><h2>Messages programmés</h2><p>Personnalisez vos échanges et automatisez les étapes du séjour.</p></div></div>
-    {error && <p className="wizard-error" role="alert">{error}</p>}{notice && <p role="status" className="manage-notice">{notice}</p>}
+    {!capabilities.canExecute && <p role="status" className="manage-notice">Staging : consultation, configuration et prévisualisation disponibles ; envois réels désactivés.</p>}{error && <p className="wizard-error" role="alert">{error}</p>}{notice && <p role="status" className="manage-notice">{notice}</p>}
     <form ref={editorRef} key={editing?.id ?? 'new'} className="dialog-form" onSubmit={create}><fieldset disabled={busy || loading} className="scheduled-fields"><legend>{editing ? 'Modifier le modèle' : 'Créer un modèle'}</legend>
       <label>Nom du modèle<input name="name" defaultValue={editing?.name ?? ''} required maxLength={120} placeholder="Bienvenue et instructions d’arrivée" /></label>
       <fieldset className="scheduled-listing-selection"><legend>Logements concernés (un ou plusieurs)</legend><ListingSelection listings={listings} selected={editing?.listing_ids} />{!listings.length && <p>Aucun logement disponible.</p>}</fieldset>
@@ -66,7 +69,8 @@ export default function ScheduledMessages({ token }: { token: string }) {
     <p>Un seul envoi par modèle et réservation. La confirmation s’applique aux nouvelles réservations créées après le modèle. Les envois automatiques nécessitent que le serveur soit démarré.</p>
     <label className="dialog-form">Réservation pour l’envoi manuel<select aria-label="Réservation pour l’envoi manuel" value={reservationId} onChange={(e) => setReservationId(e.target.value)}><option value="">Choisir une réservation confirmée</option>{bookings.map((b) => <option key={b.id} value={b.id}>{b.full_name} · {b.title} · {new Date(b.check_in).toLocaleDateString('fr-FR', {timeZone:'UTC'})}</option>)}</select></label>
     {loading ? <p role="status">Chargement des modèles…</p> : templates.length === 0 ? <p>Aucun modèle pour le moment.</p> : templates.map((t) => <article className="scheduled-template" key={t.id}><h3>{t.name}</h3><p>{events[t.event]}{['arrival','departure'].includes(t.event) ? ` · ${t.hours_before} h avant` : ''} · {t.enabled ? 'Automatique actif' : 'Automatique inactif'} · {t.sent_count} envoi(s)</p><div dangerouslySetInnerHTML={{ __html: DOMPurify.sanitize(t.body) }} /><div className="manage-actions">
-      <button disabled={busy || !t.listing_ids.includes(bookings.find((b) => b.id === reservationId)?.listing_id ?? '')} title="La réservation doit concerner un logement associé au modèle" onClick={() => { if (window.confirm('Envoyer ce message au voyageur de la réservation sélectionnée ?')) void action(async () => { await apiRequest(`/admin/scheduled-messages/${t.id}/send`, token, {method:'POST', body:JSON.stringify({reservationId})}) }, 'Message envoyé dans la discussion.') }}>Envoyer maintenant</button>
+      <button disabled={busy || !capabilities.canExecute || !t.listing_ids.includes(bookings.find((b) => b.id === reservationId)?.listing_id ?? '')} title="Les envois réels sont désactivés en staging" onClick={() => { if (window.confirm('Envoyer ce message au voyageur de la réservation sélectionnée ?')) void action(async () => { await apiRequest(`/admin/scheduled-messages/${t.id}/send`, token, {method:'POST', body:JSON.stringify({reservationId})}) }, 'Message envoyé dans la discussion.') }}>Envoyer maintenant</button>
+      <button disabled={busy || !capabilities.canPreview} onClick={() => void action(async () => { const result = await apiRequest<{ html: string }>(`/admin/scheduled-messages/${t.id}/preview`, token, { method: 'POST' }); const preview = window.open('', '_blank', 'noopener,noreferrer'); if (preview) { preview.document.title = `Prévisualisation - ${t.name}`; preview.document.body.innerHTML = DOMPurify.sanitize(result.html) } }, 'Prévisualisation générée (simulation, aucun envoi).')}>Prévisualiser</button>
       <button disabled={busy} onClick={()=>{setEditing(t);setEvent(t.event);setError('');setNotice('');editorRef.current?.scrollIntoView({behavior:'smooth',block:'start'})}}>Modifier</button>
       {t.event !== 'manual' && <button disabled={busy} onClick={() => void action(async () => { await apiRequest(`/admin/scheduled-messages/${t.id}`, token, {method:'PATCH',body:JSON.stringify({enabled:!t.enabled})}) }, 'Programmation mise à jour.')}>{t.enabled ? 'Désactiver' : 'Activer'}</button>}
       <button disabled={busy} onClick={() => { if (window.confirm('Supprimer ce modèle et arrêter sa programmation ?')) void action(async () => { await apiRequest(`/admin/scheduled-messages/${t.id}`, token, {method:'DELETE'}) }, 'Modèle supprimé.') }}>Supprimer</button>
