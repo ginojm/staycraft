@@ -28,6 +28,8 @@ const migrationNames = [
   '018_listing_cleaning_fee.sql',
   '019_payouts.sql',
   '020_payout_status.sql',
+  '021_user_roles.sql',
+  '022_email_verification.sql',
 ]
 
 async function waitForDatabase() {
@@ -56,8 +58,12 @@ try {
     )
   `)
 
-  for (const migrationName of migrationNames) {
-    const { rowCount } = await pool.query('SELECT 1 FROM schema_migrations WHERE name = $1', [migrationName])
+  // Keep the advisory lock on the same connection as the whole loop.
+  const migrationClient = await pool.connect()
+  try {
+    await migrationClient.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', ['staycraft:migrations'])
+    for (const migrationName of migrationNames) {
+    const { rowCount } = await migrationClient.query('SELECT 1 FROM schema_migrations WHERE name = $1', [migrationName])
     if (rowCount) {
       console.log(`Migration ${migrationName} is already applied`)
       continue
@@ -77,6 +83,10 @@ try {
     } finally {
       client.release()
     }
+    }
+  } finally {
+    await migrationClient.query('SELECT pg_advisory_unlock(hashtextextended($1, 0))', ['staycraft:migrations'])
+    migrationClient.release()
   }
 } catch (error) {
   console.error('Database migration failed:', error)

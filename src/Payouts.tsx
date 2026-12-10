@@ -5,6 +5,7 @@ import { BarChart3, CalendarClock, CalendarCheck, FileText, ChevronLeft, Chevron
 
 type Payment = { listingId: string; date: string; amount: number; reference: string; note: string; status?: 'paid' | 'scheduled'; id?: string; title?: string }
 type Listing = { id: string; title: string }
+type Capabilities = { canConfigure: boolean; canSimulate: boolean; canExecute: boolean }
 const money = (n: number) => n.toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' })
 const empty = (): Payment => ({ listingId: '', date: new Date().toLocaleDateString('en-CA'), amount: 0, reference: '', note: '' })
 
@@ -35,6 +36,7 @@ function parseCsv(text: string): Payment[] {
 export default function Payouts({ token }: { token: string }) {
   const [payments, setPayments] = useState<Payment[]>([])
   const [listings, setListings] = useState<Listing[]>([])
+  const [capabilities, setCapabilities] = useState<Capabilities>({ canConfigure: true, canSimulate: true, canExecute: true })
   const [draft, setDraft] = useState<Payment>(empty)
   const [preview, setPreview] = useState<Payment[]>([])
   const [year, setYear] = useState(new Date().getFullYear())
@@ -48,36 +50,42 @@ export default function Payouts({ token }: { token: string }) {
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const load = async () => {
-    const data = await apiRequest<{ payments: Payment[]; listings: Listing[] }>('/admin/payouts', token)
-    setPayments(data.payments); setListings(data.listings)
+    const data = await apiRequest<{ payments: Payment[]; listings: Listing[]; capabilities: Capabilities }>('/admin/payouts', token)
+    setPayments(data.payments); setListings(data.listings); setCapabilities(data.capabilities)
   }
   useEffect(() => { void load().catch((e) => setError(e.message)).finally(() => setLoading(false)) }, [token])
   const save = async (entries: Payment[]) => {
     setBusy(true); setError(''); setNotice('')
     try {
-      await apiRequest('/admin/payouts', token, { method: 'POST', body: JSON.stringify({ payments: entries }) })
+      await apiRequest(`/admin/payouts${capabilities.canExecute ? '' : '/simulate'}`, token, { method: 'POST', body: JSON.stringify({ payments: entries }) })
       setPreview([]); setDraft(empty()); await load(); setNotice(`${entries.length} paiement(s) enregistré(s).`)
     } catch (e) { setError(e instanceof Error ? e.message : 'Enregistrement impossible.') } finally { setBusy(false) }
   }
-  const annual = payments.filter((p) => p.date.startsWith(`${year}-`) && (!listingFilter || p.listingId === listingFilter))
+  const allAnnual = payments.filter((p) => p.date.startsWith(`${year}-`) && (!listingFilter || p.listingId === listingFilter))
+  const annual = allAnnual.filter((p) => (section === 'paid' ? p.status !== 'scheduled' : section === 'upcoming' ? p.status === 'scheduled' : true) && (!month || p.date.slice(5, 7) === month))
   const period = annual.filter((p) => !month || p.date.slice(5, 7) === month)
-  const visible = period.filter((p) => section === 'paid' ? p.status !== 'scheduled' : section === 'upcoming' ? p.status === 'scheduled' : true)
-  const totals = Array.from({ length: 12 }, (_, i) => annual.filter((p) => Number(p.date.slice(5, 7)) === i + 1).reduce((sum, p) => sum + p.amount, 0))
+  const visible = period
   const sum = (rows: Payment[]) => rows.reduce((s, p) => s + p.amount, 0)
   const paidTotal = sum(period.filter((p) => p.status !== 'scheduled'))
   const upcomingTotal = sum(period.filter((p) => p.status === 'scheduled'))
-  const max = Math.max(1, ...totals)
   const monthName = (i: number, short = false) => new Date(year, i, 1).toLocaleDateString('fr-FR', { month: short ? 'short' : 'long' })
+  const chartRows = Array.from({ length: 12 }, (_, index) => ({
+    label: monthName(index, true),
+    entries: annual.filter((p) => Number(p.date.slice(5, 7)) === index + 1 && (!month || p.date.slice(5, 7) === month)),
+  }))
+  const chartTotals = chartRows.map(({ entries }) => sum(entries))
+  const totals = chartTotals
+  const max = Math.max(1, ...chartTotals)
   const title = { performance: 'Performances', upcoming: 'À venir', paid: 'Montant payé', reports: 'Rapports' }[section]
   const report = '\uFEFFdate;logement_id;montant;reference;note;statut\n' + visible.map((p) => [p.date, p.listingId, p.amount.toFixed(2), p.reference, p.note, p.status === 'scheduled' ? 'À venir' : 'Payé'].map((v) => '"' + String(v).replace(/^[=+@-]/, "'$&").replace(/"/g, '""') + '"').join(';')).join('\n')
   return <div className="revenue-layout"><nav className="revenue-navigation" aria-label="Revenus"><h2>Revenus</h2>{([
     ['performance', 'Performances', BarChart3], ['upcoming', 'À venir', CalendarClock], ['paid', 'Montant payé', CalendarCheck], ['reports', 'Rapports', FileText],
   ] as const).map(([key, label, Icon]) => <button key={key} aria-current={section === key ? 'page' : undefined} onClick={() => setSection(key)}><Icon size={20} />{label}</button>)}</nav><div className="payouts-panel revenue-content"><header className="revenue-heading"><h2>{title}</h2><div><button onClick={() => setEditor(editor === 'create' ? null : 'create')}><Plus size={16} />Créer</button><button onClick={() => setEditor(editor === 'import' ? null : 'import')}><Upload size={16} />Importer</button></div></header>
-    {error && <p role="alert" className="wizard-error">{error}</p>}{notice && <p role="status">{notice}</p>}
+    {!capabilities.canExecute && <p role="status" className="manage-notice">Staging : consultation et simulation disponibles ; reversements réels et écritures comptables désactivés.</p>}{error && <p role="alert" className="wizard-error">{error}</p>}{notice && <p role="status">{notice}</p>}
     <div className="revenue-toolbar"><h3>Récapitulatif</h3><select aria-label="Période" value={month ? 'month' : 'year'} onChange={(e) => setMonth(e.target.value === 'year' ? '' : String(new Date().getMonth() + 1).padStart(2, '0'))}><option value="month">Vue mensuelle</option><option value="year">Vue annuelle</option></select><div className="revenue-year"><button aria-label="Année précédente" onClick={() => setYear(year - 1)}><ChevronLeft size={18} /></button><strong>{year}</strong><button aria-label="Année suivante" onClick={() => setYear(year + 1)}><ChevronRight size={18} /></button></div></div>
     <label className="revenue-property">Logement <select value={listingFilter} onChange={(e) => setListingFilter(e.target.value)}><option value="">Tous les logements</option>{listings.map((l) => <option key={l.id} value={l.id}>{l.title}</option>)}</select></label>
     {loading && <p role="status">Chargement des revenus…</p>}
-    {section === 'performance' && <><div className="revenue-chart" aria-label={`Revenus mensuels ${year}`}><div className="revenue-chart-grid">{[1, .75, .5, .25, 0].map((ratio) => <div key={ratio}><span>{money(max * ratio)}</span></div>)}</div><div className="revenue-bars">{totals.map((total, i) => {
+    {<><div className="revenue-chart" aria-label={`Revenus ${month ? 'mensuels' : 'annuels'} ${year}`}><div className="revenue-chart-grid">{[1, .75, .5, .25, 0].map((ratio) => <div key={ratio}><span>{money(max * ratio)}</span></div>)}</div><div className="revenue-bars">{totals.map((total, i) => {
       const entries = annual.filter((p) => Number(p.date.slice(5, 7)) === i + 1)
       const upcoming = sum(entries.filter((p) => p.status === 'scheduled'))
       const paid = total - upcoming
@@ -92,7 +100,7 @@ export default function Payouts({ token }: { token: string }) {
       <label>Montant (€)<input required type="number" min="0.01" step="0.01" value={draft.amount || ''} onChange={(e) => setDraft({ ...draft, amount: Number(e.target.value) })} /></label>
       <label>Référence unique<input required maxLength={180} value={draft.reference} onChange={(e) => setDraft({ ...draft, reference: e.target.value })} /></label>
       <label>Statut<select value={draft.status ?? 'paid'} onChange={(e) => setDraft({ ...draft, status: e.target.value as 'paid' | 'scheduled' })}><option value="paid">Payé</option><option value="scheduled">À venir</option></select></label>
-      <label>Note<input maxLength={2000} value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} /></label><button className="button-dark" disabled={busy || loading}>Enregistrer</button></form></section>}
+      <label>Note<input maxLength={2000} value={draft.note} onChange={(e) => setDraft({ ...draft, note: e.target.value })} /></label><button className="button-dark" disabled={busy || loading}>{capabilities.canExecute ? 'Enregistrer' : 'Simuler'}</button></form></section>}
     {editor === 'import' && <section className="revenue-editor">
     <h4>Importer des paiements</h4><p>CSV UTF-8, séparateur point-virgule ou virgule. Dates AAAA-MM-JJ. Les références doivent être uniques.</p>
     <p>Statut : <code>paid</code> pour payé, <code>scheduled</code> pour à venir. Les anciens CSV sans statut sont importés comme payés.</p>

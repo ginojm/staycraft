@@ -14,9 +14,19 @@ import Stripe from 'stripe'
 import { pool } from './db.js'
 import { registerScheduledMessages } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
-import { sendBookingConfirmation } from './mail.js'
+import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
+import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
+import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed } from './config.js'
 
 const app = express()
+export { app }
+
+// Configuration du reverse proxy
+if (trustedProxy) {
+  app.set('trust proxy', trustedProxy)
+  console.log('[StayCraft] Trusted reverse proxy configured')
+}
+
 const port = Number(process.env.API_PORT || 3001)
 const jwtSecret = process.env.JWT_SECRET
 const distDirectory = join(dirname(fileURLToPath(import.meta.url)), '..', 'dist')
@@ -25,7 +35,20 @@ const googleOAuthClient = process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLI
   ? new OAuth2Client(process.env.GOOGLE_CLIENT_ID, process.env.GOOGLE_CLIENT_SECRET, googleRedirectUri)
   : null
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
-const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null
+let stripe = null
+let bookingConfirmation = sendBookingConfirmation
+
+if (stripeMode !== 'disabled') stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
+export function setStripeClientForTests(client) {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only Stripe injection refused')
+  stripe = client
+}
+export function setBookingConfirmationForTests(sender) {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only mail injection refused')
+  bookingConfirmation = sender
+}
+console.log(`[StayCraft] Stripe mode: ${stripeMode}; payments ${enableStripePayments ? 'enabled' : 'disabled'}`)
+
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET
 
 if (!jwtSecret || jwtSecret.length < 32) {
@@ -70,25 +93,38 @@ app.use(cookieParser())
 const asyncRoute = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next)
 
 app.get('/api/stripe/config', (_req, res) => {
-  res.json({ publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || '' })
+  res.json({ publishableKey: enableStripePayments ? process.env.STRIPE_PUBLISHABLE_KEY : '' })
 })
 
-async function completeStripeCheckout(session) {
+export async function completeStripeCheckout(session, dependencies = {}) {
+  const paymentPool = dependencies.pool || pool
+  const paymentStripe = dependencies.stripe || stripe
+  const sendConfirmation = dependencies.sendConfirmation || bookingConfirmation
   let reservationId = session.metadata?.reservationId
   const draftId = session.metadata?.draftId
-  if ((!reservationId && !draftId) || session.payment_status !== 'paid') return
+  if (session.payment_status !== 'paid') return
+  if (!reservationId && !draftId) throw new Error(`Stripe paid session ${session.id} has no reservationId or draftId`)
 
-  const client = await pool.connect()
-  let confirmationEmailPending = false
+  const client = await paymentPool.connect()
   let emailData
   try {
     await client.query('BEGIN')
-    if (draftId) {
+    const { rows: existingPayments } = await client.query(
+      `SELECT reservation_id FROM payment_transactions
+       WHERE provider = 'stripe' AND provider_payment_id = $1 AND status = 'paid'
+       FOR UPDATE`,
+      [session.id],
+    )
+    if (existingPayments[0]?.reservation_id) {
+      if (reservationId && reservationId !== existingPayments[0].reservation_id) throw new Error(`Stripe reservation metadata mismatch for ${session.id}`)
+      reservationId = existingPayments[0].reservation_id
+    } else if (draftId) {
       const { rows: drafts } = await client.query('SELECT * FROM checkout_drafts WHERE id = $1 FOR UPDATE', [draftId])
       const draft = drafts[0]
-      if (!draft || draft.stripe_session_id !== session.id) throw new Error('Invalid checkout draft')
+      if (!draft) throw new Error(`Stripe payment ${session.id} has no checkout draft`)
+      if (draft.stripe_session_id !== session.id) throw new Error(`Stripe checkout draft/session mismatch for ${session.id}`)
       const data = draft.payload
-      if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error('Stripe amount mismatch')
+      if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
       reservationId = draft.reservation_id
       if (!reservationId) {
         const result = await client.query(
@@ -120,11 +156,11 @@ async function completeStripeCheckout(session) {
     const reservation = rows[0]
     if (!reservation) {
       await client.query('ROLLBACK')
-      return
+      throw new Error(`Stripe paid session ${session.id} references missing reservation ${reservationId}`)
     }
     if (reservation.status === 'cancelled') {
       await client.query('ROLLBACK')
-      return
+      throw new Error(`Stripe paid session ${session.id} references cancelled reservation ${reservationId}`)
     }
 
     const expectedAmount = Math.round(Number(reservation.total_amount) * 100)
@@ -165,9 +201,10 @@ async function completeStripeCheckout(session) {
     await client.query(
       `INSERT INTO notifications (user_id, kind, payload)
        SELECT user_id, 'new_message', jsonb_build_object('conversationId', ($2::uuid)::text)
-       FROM conversation_participants WHERE conversation_id = $2::uuid
-         AND (user_id = $1::uuid OR user_id IN (SELECT id FROM users WHERE lower(email) = 'foyal.toloman@gmail.com'))`,
-      [reservation.host_id, conversationId],
+       FROM conversation_participants cp JOIN users recipient ON recipient.id = cp.user_id
+       WHERE cp.conversation_id = $2::uuid
+         AND (cp.user_id = $1::uuid OR (recipient.role = ANY($3::text[]) AND recipient.is_active AND recipient.email_verified_at IS NOT NULL))`,
+      [reservation.host_id, conversationId, [...privilegedRoles]],
     )
     const { rows: paymentRows } = await client.query(
       `INSERT INTO payment_transactions
@@ -176,10 +213,13 @@ async function completeStripeCheckout(session) {
        ON CONFLICT (idempotency_key) DO UPDATE
        SET status = 'paid', provider_payment_id = EXCLUDED.provider_payment_id,
            metadata = EXCLUDED.metadata, updated_at = now()
+       WHERE payment_transactions.reservation_id = EXCLUDED.reservation_id
+         AND payment_transactions.amount = EXCLUDED.amount
+         AND payment_transactions.currency = EXCLUDED.currency
        RETURNING confirmation_email_sent_at`,
       [reservationId, Number(reservation.total_amount), session.id, `stripe:${session.id}`, JSON.stringify({ checkoutSessionId: session.id })],
     )
-    confirmationEmailPending = !paymentRows[0]?.confirmation_email_sent_at
+    if (!paymentRows.length) throw new Error(`Stripe payment transaction mismatch for ${session.id}`)
     emailData = {
       to: reservation.email,
       guestName: reservation.guest_name,
@@ -191,25 +231,30 @@ async function completeStripeCheckout(session) {
     await client.query('COMMIT')
   } catch (error) {
     await client.query('ROLLBACK')
+    console.error('[Stripe] checkout reconciliation failed', JSON.stringify({ sessionId: session.id, eventPaymentIntent: session.payment_intent?.id ?? session.payment_intent ?? null, draftId: draftId ?? null, reservationId: reservationId ?? null, message: error.message }))
     if (draftId && error.code === '23P01' && session.payment_intent) {
-      await stripe.refunds.create({ payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id }, { idempotencyKey: `unavailable:${session.id}` })
+      await paymentStripe.refunds.create({ payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id }, { idempotencyKey: `unavailable:${session.id}` })
     }
     throw error
   } finally {
     client.release()
   }
 
-  if (confirmationEmailPending && emailData) {
-    const sent = await sendBookingConfirmation(emailData)
-    if (sent) {
-      await pool.query(
-        `UPDATE payment_transactions
-         SET confirmation_email_sent_at = now(), updated_at = now()
-         WHERE provider = 'stripe' AND provider_payment_id = $1
-           AND confirmation_email_sent_at IS NULL`,
-        [session.id],
-      )
-    }
+  if (emailData) {
+    const emailClient = await paymentPool.connect()
+    try {
+      await emailClient.query('BEGIN')
+      const { rows } = await emailClient.query(
+        `SELECT confirmation_email_sent_at FROM payment_transactions
+         WHERE provider='stripe' AND provider_payment_id=$1 AND status='paid' FOR UPDATE`, [session.id])
+      if (!rows[0]) throw new Error(`Stripe payment ${session.id} disappeared before confirmation`)
+      if (!rows[0].confirmation_email_sent_at && await sendConfirmation(emailData)) {
+        await emailClient.query(`UPDATE payment_transactions SET confirmation_email_sent_at=now(), updated_at=now()
+          WHERE provider='stripe' AND provider_payment_id=$1`, [session.id])
+      }
+      await emailClient.query('COMMIT')
+    } catch (error) { await emailClient.query('ROLLBACK'); throw error }
+    finally { emailClient.release() }
   }
 }
 
@@ -229,6 +274,16 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   } catch (error) {
     console.error('Stripe webhook signature failed:', error.message)
     return res.status(400).json({ error: 'Signature Stripe invalide.' })
+  }
+
+  if (
+    !isStripeEventAllowed(event)
+  ) {
+    console.warn('[Stripe] Live event rejected in staging')
+
+    return res.status(400).json({
+      error: 'Live Stripe events are forbidden in staging'
+    })
   }
 
   if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
@@ -256,6 +311,13 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'Trop de tentatives. Réessayez dans quelques minutes.' },
 })
+const verificationLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 8,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'Trop de demandes. Réessayez dans quelques minutes.' },
+})
 
 const emailSchema = z.string().trim().email().max(254).transform((value) => value.toLowerCase())
 const registerSchema = z.object({
@@ -264,7 +326,7 @@ const registerSchema = z.object({
   password: z.string().min(8).max(128),
 })
 const loginSchema = z.object({ email: emailSchema, password: z.string().min(1).max(128) })
-const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active }) => ({
+const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at }) => ({
   id,
   name: full_name,
   firstName: first_name || full_name?.split(' ')[0] || '',
@@ -274,8 +336,21 @@ const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, add
   address: address || '',
   phone: phone || '',
   active: is_active !== false,
+  role: role || 'user',
+  emailVerified: Boolean(email_verified_at),
 })
 const tokenFor = (user) => jwt.sign({ sub: user.id }, jwtSecret, { expiresIn: '7d', issuer: 'foyaltoloman-api' })
+
+async function issueVerificationToken(client, user) {
+  const { token, tokenHash } = createVerificationToken()
+  await client.query('DELETE FROM email_verification_tokens WHERE user_id = $1', [user.id])
+  await client.query(
+    `INSERT INTO email_verification_tokens (token_hash, user_id, email, expires_at)
+     VALUES ($1, $2, $3, now() + ($4::text || ' hours')::interval)`,
+    [tokenHash, user.id, user.email, verificationTtlHours],
+  )
+  return token
+}
 const oauthStateCookieOptions = {
   httpOnly: true,
   secure: process.env.NODE_ENV === 'production',
@@ -405,27 +480,37 @@ async function expireUnpaidReservations() {
 
 const reservationExpiryTimer = setInterval(expireUnpaidReservations, 60_000)
 reservationExpiryTimer.unref()
-void expireUnpaidReservations()
+const initialReservationExpiry = expireUnpaidReservations()
 
 app.post('/api/auth/register', loginLimiter, validate(registerSchema), asyncRoute(async (req, res) => {
   const { name, email, password } = req.body
   const passwordHash = await bcrypt.hash(password, 12)
+  const client = await pool.connect()
+  let user
+  let verificationToken
   try {
-    const { rows } = await pool.query(
-      'INSERT INTO users (full_name, email, password_hash) VALUES ($1, $2, $3) RETURNING id, full_name, email',
+    await client.query('BEGIN')
+    const { rows } = await client.query(
+      'INSERT INTO users (full_name, email, password_hash) VALUES ($1, $2, $3) RETURNING id, full_name, email, role, email_verified_at',
       [name, email, passwordHash],
     )
-    const user = rows[0]
-    res.status(201).json({ user: safeUser(user), token: tokenFor(user) })
+    user = rows[0]
+    verificationToken = await issueVerificationToken(client, user)
+    await client.query('COMMIT')
   } catch (error) {
+    await client.query('ROLLBACK')
     if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail possède déjà un compte.' })
     throw error
+  } finally {
+    client.release()
   }
+  try { await sendEmailVerification({ to: user.email, name: user.full_name, token: verificationToken }) } catch (error) { console.error('Email verification delivery failed:', error.message) }
+  res.status(201).json({ user: safeUser(user), token: tokenFor(user), verificationPending: true })
 }))
 
 app.post('/api/auth/login', loginLimiter, validate(loginSchema), asyncRoute(async (req, res) => {
   const { email, password } = req.body
-  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, password_hash, avatar_url, address, phone, is_active FROM users WHERE email = $1', [email])
+  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, password_hash, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE email = $1', [email])
   const user = rows[0]
   const passwordMatches = user?.password_hash ? await bcrypt.compare(password, user.password_hash) : false
   if (!passwordMatches) return res.status(401).json({ error: 'Adresse e-mail ou mot de passe incorrect.' })
@@ -434,9 +519,63 @@ app.post('/api/auth/login', loginLimiter, validate(loginSchema), asyncRoute(asyn
 }))
 
 app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
-  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active FROM users WHERE id = $1', [req.userId])
+  const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE id = $1', [req.userId])
   if (!rows[0]) return res.status(401).json({ error: 'Compte introuvable.' })
   res.json({ user: safeUser(rows[0]) })
+}))
+
+const verificationSchema = z.object({ token: z.string().min(40).max(128) })
+app.post('/api/auth/verify-email', verificationLimiter, validate(verificationSchema), asyncRoute(async (req, res) => {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const { rows } = await client.query(
+      `UPDATE email_verification_tokens SET consumed_at = now()
+       WHERE token_hash = $1 AND consumed_at IS NULL AND expires_at > now()
+       RETURNING user_id, email`,
+      [hashVerificationToken(req.body.token)],
+    )
+    if (!rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Le lien de vérification est invalide, expiré ou a déjà été utilisé.' }) }
+    const result = await client.query(
+      `UPDATE users SET email_verified_at = COALESCE(email_verified_at, now()), updated_at = now()
+       WHERE id = $1 AND email = $2
+       RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at`,
+      [rows[0].user_id, rows[0].email],
+    )
+    if (!result.rows[0]) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Le lien de vérification est invalide pour cette adresse e-mail.' }) }
+    await client.query('DELETE FROM email_verification_tokens WHERE user_id = $1 AND consumed_at IS NULL', [rows[0].user_id])
+    await client.query('COMMIT')
+    return res.json({ user: safeUser(result.rows[0]), verified: true })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally { client.release() }
+}))
+
+app.post('/api/auth/resend-verification', verificationLimiter, requireAuth, asyncRoute(async (req, res) => {
+  const client = await pool.connect()
+  let user
+  let verificationToken
+  try {
+    await client.query('BEGIN')
+    const result = await client.query(
+      `SELECT id, full_name, email, email_verified_at, created_at
+       FROM users WHERE id = $1 FOR UPDATE`, [req.userId],
+    )
+    user = result.rows[0]
+    if (!user || user.email_verified_at) { await client.query('COMMIT'); return res.json({ accepted: true }) }
+    const recent = await client.query(
+      `SELECT 1 FROM email_verification_tokens WHERE user_id = $1 AND created_at > now() - ($2::text || ' seconds')::interval LIMIT 1`,
+      [user.id, verificationResendCooldownSeconds],
+    )
+    if (recent.rowCount) { await client.query('COMMIT'); return res.json({ accepted: true }) }
+    verificationToken = await issueVerificationToken(client, user)
+    await client.query('COMMIT')
+  } catch (error) {
+    await client.query('ROLLBACK'); throw error
+  } finally { client.release() }
+  try { await sendEmailVerification({ to: user.email, name: user.full_name, token: verificationToken }) } catch (error) { console.error('Email verification delivery failed:', error.message) }
+  res.json({ accepted: true })
 }))
 
 const accountSchema = z.object({
@@ -454,17 +593,32 @@ const accountSchema = z.object({
 
 app.patch('/api/account', requireAuth, validate(accountSchema), asyncRoute(async (req, res) => {
   const { firstName, lastName, email, avatarUrl, address, phone } = req.body
+  const client = await pool.connect()
+  let user
+  let verificationToken
   try {
-    const { rows } = await pool.query(
-      `UPDATE users SET first_name=$2, last_name=$3, full_name=$4, email=$5, avatar_url=$6, address=$7, phone=$8, updated_at=now()
-       WHERE id=$1 RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active`,
-      [req.userId, firstName, lastName, `${firstName} ${lastName}`.trim(), email, avatarUrl, address, phone],
+    await client.query('BEGIN')
+    const current = await client.query('SELECT email FROM users WHERE id = $1 FOR UPDATE', [req.userId])
+    if (!current.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Compte introuvable.' }) }
+    const emailChanged = current.rows[0].email !== email
+    const result = await client.query(
+      `UPDATE users SET first_name=$2, last_name=$3, full_name=$4, email=$5, avatar_url=$6, address=$7, phone=$8,
+       email_verified_at = CASE WHEN $9::boolean THEN NULL ELSE email_verified_at END, updated_at=now()
+       WHERE id=$1 RETURNING id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at`,
+      [req.userId, firstName, lastName, `${firstName} ${lastName}`.trim(), email, avatarUrl, address, phone, emailChanged],
     )
-    res.json({ user: safeUser(rows[0]) })
+    user = result.rows[0]
+    if (emailChanged) verificationToken = await issueVerificationToken(client, user)
+    await client.query('COMMIT')
   } catch (error) {
+    await client.query('ROLLBACK')
     if (error.code === '23505') return res.status(409).json({ error: 'Cette adresse e-mail possède déjà un compte.' })
     throw error
+  } finally { client.release() }
+  if (verificationToken) {
+    try { await sendEmailVerification({ to: user.email, name: user.full_name, token: verificationToken }) } catch (error) { console.error('Email verification delivery failed:', error.message) }
   }
+  res.json({ user: safeUser(user), verificationPending: Boolean(verificationToken) })
 }))
 
 app.get('/api/auth/providers', (_req, res) => {
@@ -520,7 +674,7 @@ app.get('/api/auth/google/callback', asyncRoute(async (req, res) => {
        SET google_sub = COALESCE(users.google_sub, EXCLUDED.google_sub),
            email_verified_at = COALESCE(users.email_verified_at, EXCLUDED.email_verified_at)
        WHERE users.google_sub IS NULL OR users.google_sub = EXCLUDED.google_sub
-       RETURNING id, full_name, email`,
+       RETURNING id, full_name, email, role, email_verified_at`,
       [fullName, email, googleUser.sub],
     )
     if (!rows[0]) return res.redirect(googleResultUrl('auth_error', 'google_account_conflict'))
@@ -555,7 +709,7 @@ app.post('/api/auth/google/exchange', loginLimiter, validate(googleCodeSchema), 
   if (!rows[0]) return res.status(401).json({ error: 'Le lien Google a expiré ou a déjà été utilisé.' })
 
   const { rows: users } = await pool.query(
-    'SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active FROM users WHERE id = $1',
+    'SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE id = $1',
     [rows[0].user_id],
   )
   if (!users[0]) return res.status(401).json({ error: 'Compte Google introuvable.' })
@@ -659,7 +813,7 @@ app.get('/api/favorites', requireAuth, asyncRoute(async (req, res) => {
 }))
 
 const requireSuperhost = asyncRoute(async (req, res, next) => {
-  const result = await pool.query("SELECT 1 FROM users WHERE id = $1 AND lower(email) = 'foyal.toloman@gmail.com'", [req.userId])
+  const result = await pool.query("SELECT 1 FROM users WHERE id = $1 AND role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL", [req.userId, [...privilegedRoles]])
   if (!result.rowCount) return res.status(403).json({ error: 'Cette fonction est réservée au superhôte.' })
   next()
 })
@@ -675,7 +829,7 @@ app.get('/api/calendars/access', requireAuth, asyncRoute(async (req, res) => {
 }))
 
 app.get(['/api/admin/calendars', '/api/calendars'], requireAuth, asyncRoute(async (req, res) => {
-  const { rows } = await pool.query("SELECT lower(email) = 'foyal.toloman@gmail.com' AS superhost FROM users WHERE id = $1", [req.userId])
+  const { rows } = await pool.query("SELECT (role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL) AS superhost FROM users WHERE id = $1", [req.userId, [...privilegedRoles]])
   const allListings = rows[0]?.superhost === true
   const [listingResult, reservationResult] = await Promise.all([
     pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id = $2::uuid) GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`, [allListings, req.userId]),
@@ -829,6 +983,7 @@ app.post('/api/bookings/:bookingId/cancel', requireAuth, validateUuidParam('book
 }))
 
 app.post('/api/payments/verify', requireAuth, asyncRoute(async (req, res) => {
+  if (stripeMode === 'disabled') return res.status(503).json({ error: 'Rapprochement Stripe désactivé.' })
   const sessionId = req.body?.sessionId
   if (typeof sessionId !== 'string' || !sessionId.startsWith('cs_') || sessionId.length > 255) return res.status(400).json({ error: 'Session invalide.' })
   if (!stripe) return res.status(503).json({ error: 'Paiement indisponible.' })
@@ -865,6 +1020,7 @@ const createBookingSchema = z.object({
 })
 
 app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute(async (req, res) => {
+  if (!enableStripePayments) return res.status(503).json({ error: 'Paiements désactivés.' })
   const { listingId, checkIn, checkOut, guests, addOns, addOnIds } = req.body
   const requestedAddons = addOns.length ? addOns : addOnIds.map((id) => ({ id, quantity: 1 }))
   const requestedAddonIds = requestedAddons.map((addon) => addon.id)
@@ -961,6 +1117,7 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
 }))
 
 app.post('/api/bookings/:bookingId/checkout', requireAuth, validateUuidParam('bookingId'), asyncRoute(async (req, res) => {
+  if (!enableStripePayments) return res.status(503).json({ error: 'Paiements désactivés.' })
   if (!stripe) return res.status(503).json({ error: 'Le paiement Stripe n’est pas encore configuré.' })
 
   const { rows } = await pool.query(
@@ -1225,6 +1382,12 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+export async function stopBackgroundTasksForTests() {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only shutdown refused')
+  clearInterval(reservationExpiryTimer)
+  clearInterval(scheduledMessagesTimer)
+  await initialReservationExpiry
+}
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Route API introuvable.' }))
 
 app.use(express.static(distDirectory, { index: false, maxAge: 0 }))
@@ -1236,14 +1399,25 @@ app.use((error, _req, res, _next) => {
   res.status(500).json({ error: 'Une erreur serveur est survenue.' })
 })
 
-const server = app.listen(port, () => {
+if (process.env.APP_ENV === 'production') {
+  const initialized = await pool.query("SELECT to_regclass('public.production_initialization') AS marker")
+  if (!initialized.rows[0].marker || !(await pool.query('SELECT 1 FROM production_initialization WHERE id=true')).rowCount) {
+    clearInterval(reservationExpiryTimer)
+    clearInterval(scheduledMessagesTimer)
+    await initialReservationExpiry
+    await pool.end()
+    throw new Error('Production database initialization is required before serving traffic')
+  }
+}
+
+const server = process.env.NODE_ENV === 'test' && process.env.STAYCRAFT_TEST_NO_LISTEN === '1' ? null : app.listen(port, () => {
   console.log(`Foyaltoloman API listening on http://localhost:${port}`)
 })
 
 async function shutdown() {
   clearInterval(reservationExpiryTimer)
   clearInterval(scheduledMessagesTimer)
-  server.close()
+  server?.close()
   await pool.end()
 }
 

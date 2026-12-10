@@ -39,7 +39,7 @@ export default function MessagingSettings({ token, onClose, onDraft, conversatio
       {page === 'payouts' && <Payouts token={token} />}
       {page === 'suggested' && <><p>Sélectionnez une réponse pour l’insérer dans votre brouillon, sans l’envoyer.</p>{['Bonjour, merci pour votre message ! Je reviens vers vous rapidement.', 'Bonjour, votre arrivée approche ! À quelle heure prévoyez-vous d’arriver ?', 'Merci pour votre séjour ! Nous espérons vous accueillir à nouveau bientôt.'].map((text) => <button className="messaging-settings-choice" key={text} onClick={() => { onDraft(text); onClose() }}>{text}</button>)}</>}
       {page === 'previous' && <>{conversations.length ? conversations.map((c) => <button className="messaging-settings-choice" key={c.id} onClick={() => { onSelect(c.id); onClose() }}><strong>{c.guestName}</strong> · {c.property}</button>) : <p>Aucune conversation disponible.</p>}</>}
-      {page === 'feedback' && <p>Pour transmettre une remarque sur la messagerie, contactez <a href="mailto:foyal.toloman@gmail.com?subject=Remarque%20sur%20la%20messagerie">foyal.toloman@gmail.com</a> depuis votre application de courrier.</p>}
+      {page === 'feedback' && <p>Pour transmettre une remarque sur la messagerie, contactez <a href="mailto:bonjour@foyaltoloman.fr?subject=Remarque%20sur%20la%20messagerie">bonjour@foyaltoloman.fr</a> depuis votre application de courrier.</p>}
     </div></div>
   </section></div>
 }
