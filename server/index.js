@@ -16,9 +16,10 @@ import { registerScheduledMessages } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
 import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
 import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
-import { isStaging, trustedProxy, privilegedRoles, isStripeEventAllowed } from './config.js'
+import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed } from './config.js'
 
 const app = express()
+export { app }
 
 // Configuration du reverse proxy
 if (trustedProxy) {
@@ -35,21 +36,18 @@ const googleOAuthClient = process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLI
   : null
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
 let stripe = null
+let bookingConfirmation = sendBookingConfirmation
 
-if (isStaging) {
-  if (
-    !process.env.STRIPE_SECRET_KEY?.startsWith('sk_test_') ||
-    !process.env.STRIPE_PUBLISHABLE_KEY?.startsWith('pk_test_')
-  ) {
-    throw new Error(
-      'StayCraft staging requires Stripe test keys'
-    )
-  }
-
-  console.log('[StayCraft] Stripe TEST mode enabled')
+if (stripeMode !== 'disabled') stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
+export function setStripeClientForTests(client) {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only Stripe injection refused')
+  stripe = client
 }
-
-if (process.env.STRIPE_SECRET_KEY) stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
+export function setBookingConfirmationForTests(sender) {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only mail injection refused')
+  bookingConfirmation = sender
+}
+console.log(`[StayCraft] Stripe mode: ${stripeMode}; payments ${enableStripePayments ? 'enabled' : 'disabled'}`)
 
 const stripeWebhookSecret = process.env.STRIPE_WEBHOOK_SECRET
 
@@ -95,17 +93,19 @@ app.use(cookieParser())
 const asyncRoute = (handler) => (req, res, next) => Promise.resolve(handler(req, res, next)).catch(next)
 
 app.get('/api/stripe/config', (_req, res) => {
-  res.json({ publishableKey: process.env.STRIPE_PUBLISHABLE_KEY || '' })
+  res.json({ publishableKey: enableStripePayments ? process.env.STRIPE_PUBLISHABLE_KEY : '' })
 })
 
-async function completeStripeCheckout(session) {
+export async function completeStripeCheckout(session, dependencies = {}) {
+  const paymentPool = dependencies.pool || pool
+  const paymentStripe = dependencies.stripe || stripe
+  const sendConfirmation = dependencies.sendConfirmation || bookingConfirmation
   let reservationId = session.metadata?.reservationId
   const draftId = session.metadata?.draftId
   if (session.payment_status !== 'paid') return
   if (!reservationId && !draftId) throw new Error(`Stripe paid session ${session.id} has no reservationId or draftId`)
 
-  const client = await pool.connect()
-  let confirmationEmailPending = false
+  const client = await paymentPool.connect()
   let emailData
   try {
     await client.query('BEGIN')
@@ -116,6 +116,7 @@ async function completeStripeCheckout(session) {
       [session.id],
     )
     if (existingPayments[0]?.reservation_id) {
+      if (reservationId && reservationId !== existingPayments[0].reservation_id) throw new Error(`Stripe reservation metadata mismatch for ${session.id}`)
       reservationId = existingPayments[0].reservation_id
     } else if (draftId) {
       const { rows: drafts } = await client.query('SELECT * FROM checkout_drafts WHERE id = $1 FOR UPDATE', [draftId])
@@ -159,7 +160,7 @@ async function completeStripeCheckout(session) {
     }
     if (reservation.status === 'cancelled') {
       await client.query('ROLLBACK')
-      return
+      throw new Error(`Stripe paid session ${session.id} references cancelled reservation ${reservationId}`)
     }
 
     const expectedAmount = Math.round(Number(reservation.total_amount) * 100)
@@ -212,10 +213,13 @@ async function completeStripeCheckout(session) {
        ON CONFLICT (idempotency_key) DO UPDATE
        SET status = 'paid', provider_payment_id = EXCLUDED.provider_payment_id,
            metadata = EXCLUDED.metadata, updated_at = now()
+       WHERE payment_transactions.reservation_id = EXCLUDED.reservation_id
+         AND payment_transactions.amount = EXCLUDED.amount
+         AND payment_transactions.currency = EXCLUDED.currency
        RETURNING confirmation_email_sent_at`,
       [reservationId, Number(reservation.total_amount), session.id, `stripe:${session.id}`, JSON.stringify({ checkoutSessionId: session.id })],
     )
-    confirmationEmailPending = !paymentRows[0]?.confirmation_email_sent_at
+    if (!paymentRows.length) throw new Error(`Stripe payment transaction mismatch for ${session.id}`)
     emailData = {
       to: reservation.email,
       guestName: reservation.guest_name,
@@ -229,24 +233,28 @@ async function completeStripeCheckout(session) {
     await client.query('ROLLBACK')
     console.error('[Stripe] checkout reconciliation failed', JSON.stringify({ sessionId: session.id, eventPaymentIntent: session.payment_intent?.id ?? session.payment_intent ?? null, draftId: draftId ?? null, reservationId: reservationId ?? null, message: error.message }))
     if (draftId && error.code === '23P01' && session.payment_intent) {
-      await stripe.refunds.create({ payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id }, { idempotencyKey: `unavailable:${session.id}` })
+      await paymentStripe.refunds.create({ payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id }, { idempotencyKey: `unavailable:${session.id}` })
     }
     throw error
   } finally {
     client.release()
   }
 
-  if (confirmationEmailPending && emailData) {
-    const sent = await sendBookingConfirmation(emailData)
-    if (sent) {
-      await pool.query(
-        `UPDATE payment_transactions
-         SET confirmation_email_sent_at = now(), updated_at = now()
-         WHERE provider = 'stripe' AND provider_payment_id = $1
-           AND confirmation_email_sent_at IS NULL`,
-        [session.id],
-      )
-    }
+  if (emailData) {
+    const emailClient = await paymentPool.connect()
+    try {
+      await emailClient.query('BEGIN')
+      const { rows } = await emailClient.query(
+        `SELECT confirmation_email_sent_at FROM payment_transactions
+         WHERE provider='stripe' AND provider_payment_id=$1 AND status='paid' FOR UPDATE`, [session.id])
+      if (!rows[0]) throw new Error(`Stripe payment ${session.id} disappeared before confirmation`)
+      if (!rows[0].confirmation_email_sent_at && await sendConfirmation(emailData)) {
+        await emailClient.query(`UPDATE payment_transactions SET confirmation_email_sent_at=now(), updated_at=now()
+          WHERE provider='stripe' AND provider_payment_id=$1`, [session.id])
+      }
+      await emailClient.query('COMMIT')
+    } catch (error) { await emailClient.query('ROLLBACK'); throw error }
+    finally { emailClient.release() }
   }
 }
 
@@ -472,7 +480,7 @@ async function expireUnpaidReservations() {
 
 const reservationExpiryTimer = setInterval(expireUnpaidReservations, 60_000)
 reservationExpiryTimer.unref()
-void expireUnpaidReservations()
+const initialReservationExpiry = expireUnpaidReservations()
 
 app.post('/api/auth/register', loginLimiter, validate(registerSchema), asyncRoute(async (req, res) => {
   const { name, email, password } = req.body
@@ -975,6 +983,7 @@ app.post('/api/bookings/:bookingId/cancel', requireAuth, validateUuidParam('book
 }))
 
 app.post('/api/payments/verify', requireAuth, asyncRoute(async (req, res) => {
+  if (stripeMode === 'disabled') return res.status(503).json({ error: 'Rapprochement Stripe désactivé.' })
   const sessionId = req.body?.sessionId
   if (typeof sessionId !== 'string' || !sessionId.startsWith('cs_') || sessionId.length > 255) return res.status(400).json({ error: 'Session invalide.' })
   if (!stripe) return res.status(503).json({ error: 'Paiement indisponible.' })
@@ -1011,6 +1020,7 @@ const createBookingSchema = z.object({
 })
 
 app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute(async (req, res) => {
+  if (!enableStripePayments) return res.status(503).json({ error: 'Paiements désactivés.' })
   const { listingId, checkIn, checkOut, guests, addOns, addOnIds } = req.body
   const requestedAddons = addOns.length ? addOns : addOnIds.map((id) => ({ id, quantity: 1 }))
   const requestedAddonIds = requestedAddons.map((addon) => addon.id)
@@ -1107,6 +1117,7 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
 }))
 
 app.post('/api/bookings/:bookingId/checkout', requireAuth, validateUuidParam('bookingId'), asyncRoute(async (req, res) => {
+  if (!enableStripePayments) return res.status(503).json({ error: 'Paiements désactivés.' })
   if (!stripe) return res.status(503).json({ error: 'Le paiement Stripe n’est pas encore configuré.' })
 
   const { rows } = await pool.query(
@@ -1371,6 +1382,12 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+export async function stopBackgroundTasksForTests() {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only shutdown refused')
+  clearInterval(reservationExpiryTimer)
+  clearInterval(scheduledMessagesTimer)
+  await initialReservationExpiry
+}
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Route API introuvable.' }))
 
 app.use(express.static(distDirectory, { index: false, maxAge: 0 }))
@@ -1382,14 +1399,25 @@ app.use((error, _req, res, _next) => {
   res.status(500).json({ error: 'Une erreur serveur est survenue.' })
 })
 
-const server = app.listen(port, () => {
+if (process.env.APP_ENV === 'production') {
+  const initialized = await pool.query("SELECT to_regclass('public.production_initialization') AS marker")
+  if (!initialized.rows[0].marker || !(await pool.query('SELECT 1 FROM production_initialization WHERE id=true')).rowCount) {
+    clearInterval(reservationExpiryTimer)
+    clearInterval(scheduledMessagesTimer)
+    await initialReservationExpiry
+    await pool.end()
+    throw new Error('Production database initialization is required before serving traffic')
+  }
+}
+
+const server = process.env.NODE_ENV === 'test' && process.env.STAYCRAFT_TEST_NO_LISTEN === '1' ? null : app.listen(port, () => {
   console.log(`Foyaltoloman API listening on http://localhost:${port}`)
 })
 
 async function shutdown() {
   clearInterval(reservationExpiryTimer)
   clearInterval(scheduledMessagesTimer)
-  server.close()
+  server?.close()
   await pool.end()
 }
 
