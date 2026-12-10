@@ -36,9 +36,12 @@ services:
       NODE_EXTRA_CA_CERTS: /app/server/certs/ctm-root.pem
       API_PORT: 3001
       APP_ENV: ${APP_ENV:-staging}
+      STRIPE_MODE: ${STRIPE_MODE:-disabled}
+      ENABLE_STRIPE_PAYMENTS: ${ENABLE_STRIPE_PAYMENTS:-false}
       TRUSTED_PROXY_IP: ${TRUSTED_PROXY_IP:-}
       ENABLE_SCHEDULED_MESSAGES: ${ENABLE_SCHEDULED_MESSAGES:-false}
       ENABLE_PAYOUTS: ${ENABLE_PAYOUTS:-false}
+      ENABLE_AIRBNB_SYNC: ${ENABLE_AIRBNB_SYNC:-false}
       DATABASE_URL: postgres://${POSTGRES_USER:-foyaltoloman}:${POSTGRES_PASSWORD:?Set POSTGRES_PASSWORD in .env}@db:5432/${POSTGRES_DB:-foyaltoloman}
       JWT_SECRET: ${JWT_SECRET:?Set JWT_SECRET in .env}
       GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
@@ -52,6 +55,8 @@ services:
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PORT: ${SMTP_PORT:-1025}
       SMTP_SECURE: ${SMTP_SECURE:-false}
+      SMTP_TLS_MODE: ${SMTP_TLS_MODE:-disabled}
+      PRODUCTION_DATABASE_NAME: ${PRODUCTION_DATABASE_NAME:-}
       SMTP_USER: ${SMTP_USER:-}
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       SMTP_FROM: "${SMTP_FROM:-Foyaltoloman <noreply@foyaltoloman.local>}"
