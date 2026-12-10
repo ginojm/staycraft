@@ -1,6 +1,5 @@
 import 'dotenv/config'
 import { pathToFileURL } from 'node:url'
-import { pool } from './db.js'
 
 const userIds = Array.from({ length: 12 }, (_, i) => `10000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
 const listingIds = Array.from({ length: 12 }, (_, i) => `20000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
@@ -62,6 +61,7 @@ export async function initializeProduction(client, apply = false) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
+  const { pool } = await import('./db.js')
   const client = await pool.connect()
   try { console.log(await initializeProduction(client, process.argv.includes('--apply'))) }
   catch (error) { console.error('Production initialization refused:', error.message); process.exitCode = 1 }

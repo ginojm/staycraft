@@ -480,7 +480,7 @@ async function expireUnpaidReservations() {
 
 const reservationExpiryTimer = setInterval(expireUnpaidReservations, 60_000)
 reservationExpiryTimer.unref()
-void expireUnpaidReservations()
+const initialReservationExpiry = expireUnpaidReservations()
 
 app.post('/api/auth/register', loginLimiter, validate(registerSchema), asyncRoute(async (req, res) => {
   const { name, email, password } = req.body
@@ -1382,6 +1382,12 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+export async function stopBackgroundTasksForTests() {
+  if (process.env.NODE_ENV !== 'test') throw new Error('Test-only shutdown refused')
+  clearInterval(reservationExpiryTimer)
+  clearInterval(scheduledMessagesTimer)
+  await initialReservationExpiry
+}
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Route API introuvable.' }))
 
 app.use(express.static(distDirectory, { index: false, maxAge: 0 }))
@@ -1396,6 +1402,10 @@ app.use((error, _req, res, _next) => {
 if (process.env.APP_ENV === 'production') {
   const initialized = await pool.query("SELECT to_regclass('public.production_initialization') AS marker")
   if (!initialized.rows[0].marker || !(await pool.query('SELECT 1 FROM production_initialization WHERE id=true')).rowCount) {
+    clearInterval(reservationExpiryTimer)
+    clearInterval(scheduledMessagesTimer)
+    await initialReservationExpiry
+    await pool.end()
     throw new Error('Production database initialization is required before serving traffic')
   }
 }

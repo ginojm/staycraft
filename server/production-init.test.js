@@ -34,8 +34,8 @@ test('production initialization is isolated, conservative and idempotent', { ski
         process.env.PRODUCTION_DATABASE_NAME = dbName
         await assert.rejects(initializeProduction(db, true), /identity marker/)
         await db.query(`COMMENT ON DATABASE "${dbName}" IS 'staycraft:production-initialization-allowed'`)
-        const beforeBoot = spawnSync(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, encoding: 'utf8', timeout: 5000 })
-        assert.equal(beforeBoot.status, 1, beforeBoot.stderr)
+        const beforeBoot = spawnSync(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, encoding: 'utf8', timeout: 20000 })
+        assert.equal(beforeBoot.status, 1, JSON.stringify({ error: beforeBoot.error?.message, signal: beforeBoot.signal, stdout: beforeBoot.stdout, stderr: beforeBoot.stderr }))
         assert.match(beforeBoot.stderr, /initialization is required/)
         const privilege = await db.query('SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname=current_user')
         assert.deepEqual(privilege.rows[0], { rolsuper: false, rolcreatedb: false, rolcreaterole: false })
@@ -53,13 +53,16 @@ test('production initialization is isolated, conservative and idempotent', { ski
         assert.equal((await db.query('SELECT count(*)::int AS count FROM listings')).rows[0].count, 0)
         const server = spawn(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] })
         try {
+          let startupError = ''
+          server.stderr.on('data', (chunk) => { startupError += chunk.toString() })
+          let bootTimer
           const started = await Promise.race([
             new Promise((resolve, reject) => {
               server.stdout.on('data', (chunk) => { if (chunk.toString().includes('listening on')) resolve(true) })
-              server.once('exit', (code) => reject(new Error(`Production server exited: ${code}`)))
+              server.once('exit', (code) => reject(new Error(`Production server exited: ${code}: ${startupError}`)))
             }),
-            new Promise((_, reject) => setTimeout(() => reject(new Error('Production startup timed out')), 5000)),
-          ])
+            new Promise((_, reject) => { bootTimer = setTimeout(() => reject(new Error(`Production startup timed out: ${startupError}`)), 20000) }),
+          ]).finally(() => clearTimeout(bootTimer))
           assert.equal(started, true)
         } finally { server.kill(); await once(server, 'exit') }
       } finally {

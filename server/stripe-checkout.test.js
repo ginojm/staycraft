@@ -19,7 +19,7 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
     assert.equal(migration.status, 0, migration.stderr)
     Object.assign(process.env, env)
     const { pool } = await import('./db.js')
-    const { completeStripeCheckout, app, setStripeClientForTests, setBookingConfirmationForTests } = await import('./index.js')
+    const { completeStripeCheckout, app, setStripeClientForTests, setBookingConfirmationForTests, stopBackgroundTasksForTests } = await import('./index.js')
     let emails = 0
     const refunds = new Set()
     const mockStripe = new Stripe('sk_test_mock_only')
@@ -77,7 +77,7 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
       assert.equal((await pool.query('SELECT reservation_id FROM checkout_drafts WHERE id=$1', [competingDraft])).rows[0].reservation_id, null)
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM reservations WHERE guest_id=$1',[guest])).rows[0].n, 1)
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM payment_transactions WHERE reservation_id IN (SELECT id FROM reservations WHERE guest_id=$1)',[guest])).rows[0].n, 1)
-    } finally { await pool.end() }
+    } finally { await stopBackgroundTasksForTests(); await pool.end() }
   } finally {
     await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
     await admin.end()
