@@ -1,0 +1,125 @@
+
+name: StayCraft - CI/CD Production
+
+on:
+  workflow_dispatch:
+    inputs:
+      operation:
+        description: "Operation Production"
+        required: true
+        default: check
+        type: choice
+        options:
+          - check
+          - deploy
+
+permissions: {}
+
+concurrency:
+  group: staycraft-production
+  cancel-in-progress: false
+
+jobs:
+  production:
+
+    name: Promotion StayCraft Production
+
+    if: github.ref == 'refs/heads/main'
+
+    runs-on: ubuntu-24.04
+
+    timeout-minutes: 45
+
+    environment:
+      name: production
+      url: https://foyalstays.fr
+
+    env:
+      VPS_HOST: ${{ vars.VPS_HOST }}
+      VPS_PORT: ${{ vars.VPS_PORT }}
+      VPS_USER: ${{ vars.VPS_USER }}
+      VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
+      DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
+      OPERATION: ${{ inputs.operation }}
+      IMAGE_DIGEST: sha256:b540955b7c6f4d5891d79ccc18f5dc886c51dc545f6bfcae92de3821d72a6897
+
+    steps:
+
+      - name: Configurer SSH Production
+        env:
+          VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
+        run: |
+          set -Eeuo pipefail
+          umask 077
+
+          mkdir -p ~/.ssh
+
+          test -n "$VPS_SSH_PRIVATE_KEY"
+          test -n "$VPS_KNOWN_HOSTS"
+
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" |
+            tr -d '\r' > ~/.ssh/staycraft_production
+
+          printf '%s\n' "$VPS_KNOWN_HOSTS" |
+            tr -d '\r' > ~/.ssh/known_hosts
+
+          chmod 600 ~/.ssh/staycraft_production
+          chmod 600 ~/.ssh/known_hosts
+
+          ssh-keygen -y -P '' \
+            -f ~/.ssh/staycraft_production \
+            < /dev/null > ~/.ssh/staycraft_production.pub
+
+          FINGERPRINT=$(ssh-keygen -lf \
+            ~/.ssh/staycraft_production.pub |
+            awk '{print $2}')
+
+          EXPECTED="SHA256:mF9RWKjnRL+XApCOPx8Jg5d/6yHG1YzweIn2aj30gyE"
+
+          test "$FINGERPRINT" = "$EXPECTED"
+
+          echo "Cle SSH Production valide"
+
+      - name: Verifier la connexion VPS
+        run: |
+          set -Eeuo pipefail
+
+          ssh \
+            -i ~/.ssh/staycraft_production \
+            -p "$VPS_PORT" \
+            -o IdentityAgent=none \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 \
+            "$VPS_USER@$VPS_HOST" check
+
+      - name: Deployer FoyalStays
+        if: inputs.operation == 'deploy'
+        run: |
+          set -Eeuo pipefail
+
+          if [[ "$DEPLOY_ENABLED" != "true" ]]; then
+            echo "::error::Deploiement Production desactive"
+            exit 1
+          fi
+
+          [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          ssh \
+            -i ~/.ssh/staycraft_production \
+            -p "$VPS_PORT" \
+            -o IdentityAgent=none \
+            -o BatchMode=yes \
+            -o IdentitiesOnly=yes \
+            -o StrictHostKeyChecking=yes \
+            -o ConnectTimeout=20 \
+            -o ServerAliveInterval=30 \
+            "$VPS_USER@$VPS_HOST" \
+            "deploy $IMAGE_DIGEST"
+
+      - name: Nettoyer la cle SSH
+        if: always()
+        run: |
+          rm -f ~/.ssh/staycraft_production
+          rm -f ~/.ssh/staycraft_production.pub
