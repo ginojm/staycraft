@@ -14,6 +14,24 @@ export function resolveConfig(env = process.env) {
   const enableScheduledMessages = parseBoolean(env.ENABLE_SCHEDULED_MESSAGES, false)
   const enablePayouts = parseBoolean(env.ENABLE_PAYOUTS, false)
   const enableAirbnbSync = parseBoolean(env.ENABLE_AIRBNB_SYNC, false)
+  const enableCalendarSync = parseBoolean(env.ENABLE_CALENDAR_SYNC, false)
+  const numberSetting = (name, fallback, min, max) => {
+    const raw = env[name]
+    const value = raw === undefined || raw === '' ? fallback : Number(raw)
+    if (!Number.isInteger(value) || value < min || value > max) throw new Error(`Invalid ${name}`)
+    return value
+  }
+  const calendarSync = {
+    enabled: enableCalendarSync,
+    intervalMinutes: numberSetting('CALENDAR_SYNC_INTERVAL_MINUTES', 15, 5, 1440),
+    timeoutMs: numberSetting('CALENDAR_SYNC_TIMEOUT_MS', 15000, 1000, 60000),
+    lookaheadDays: numberSetting('CALENDAR_SYNC_LOOKAHEAD_DAYS', 730, 1, 3650),
+    maxRetries: numberSetting('CALENDAR_SYNC_MAX_RETRIES', 3, 0, 10),
+    concurrency: numberSetting('CALENDAR_SYNC_CONCURRENCY', 3, 1, 20),
+    staleAfterMinutes: numberSetting('CALENDAR_SYNC_STALE_AFTER_MINUTES', 360, 15, 43200),
+    maxFileBytes: numberSetting('CALENDAR_SYNC_MAX_FILE_BYTES', 2097152, 1024, 10485760),
+  }
+  if (enableCalendarSync && !env.CALENDAR_URL_ENCRYPTION_KEY?.match(/^[a-fA-F0-9]{64}$/)) throw new Error('CALENDAR_URL_ENCRYPTION_KEY must be 32 random bytes in hex when calendar sync is enabled')
   if (appEnv === 'staging' && stripeMode === 'live') throw new Error('Stripe live forbidden in staging')
   if (stripeMode === 'live' && appEnv !== 'production') throw new Error('Stripe live requires production')
   if (enableStripePayments && stripeMode === 'disabled') throw new Error('Stripe payments require an explicit mode')
@@ -31,13 +49,14 @@ export function resolveConfig(env = process.env) {
     if (!env.STRIPE_PUBLISHABLE_KEY?.startsWith(`pk_${suffix}_`)) throw new Error('Stripe publishable key does not match mode')
     if (!env.STRIPE_WEBHOOK_SECRET?.startsWith('whsec_')) throw new Error('Stripe webhook secret required')
   }
-  return { appEnv, stripeMode, enableStripePayments, enableScheduledMessages, enablePayouts, enableAirbnbSync }
+  return { appEnv, stripeMode, enableStripePayments, enableScheduledMessages, enablePayouts, enableAirbnbSync, calendarSync }
 }
 
 const config = resolveConfig()
 export const isStaging = config.appEnv === 'staging'
 export const trustedProxy = process.env.TRUSTED_PROXY_IP?.trim() || ''
 export const { stripeMode, enableStripePayments, enableScheduledMessages, enablePayouts, enableAirbnbSync } = config
+export const calendarSync = config.calendarSync
 export const privilegedRoles = new Set(['admin', 'superhost'])
 
 export function isPrivilegedUser(user) {

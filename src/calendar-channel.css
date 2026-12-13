@@ -1,0 +1,39 @@
+.channel-manager { max-width: 1500px; margin: 0 auto; padding: 28px 4vw 70px; color: var(--ink); }
+.channel-heading, .channel-metrics, .channel-actions, .channel-connection, .channel-block { display: flex; align-items: center; justify-content: space-between; gap: 14px; flex-wrap: wrap; }
+.channel-heading h2 { margin: 6px 0; font-size: 26px; }
+.channel-heading p, .channel-card p { color: var(--muted); }
+.channel-actions button, .channel-block button { border: 1px solid var(--line); border-radius: 9px; background: #fff; padding: 8px 11px; cursor: pointer; }
+.channel-actions button:disabled, .channel-block button:disabled { opacity: .5; cursor: not-allowed; }
+.channel-actions button[aria-pressed='true'] { background: var(--forest); color: #fff; }
+.channel-metrics { margin: 18px 0; }
+.channel-metrics select, .channel-form select, .channel-form input { border: 1px solid var(--line); border-radius: 8px; padding: 9px; background: #fff; color: var(--ink); }
+.channel-calendar { overflow-x: auto; border: 1px solid var(--line); border-radius: 12px; background: #fff; }
+.channel-weekdays, .channel-days { display: grid; grid-template-columns: repeat(7, minmax(100px, 1fr)); }
+.channel-weekdays span { padding: 9px; text-align: center; font-weight: 600; background: #f8f8f6; }
+.channel-day { min-height: 100px; padding: 8px; border-top: 1px solid var(--line); border-right: 1px solid var(--line); }
+.channel-day.today { outline: 2px solid var(--gold); outline-offset: -2px; }
+.channel-day strong { display: block; margin-bottom: 5px; }
+.channel-event { display: block; border-radius: 5px; margin: 3px 0; padding: 3px 5px; font-size: 11px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.channel-event.airbnb, .channel-legend .airbnb { background: #ffe3de; color: #a93624; }
+.channel-event.staycraft, .channel-legend .staycraft { background: #dff3e9; color: #176444; }
+.channel-event.booking, .channel-legend .booking { background: #e2edff; color: #164a93; }
+.channel-event.vrbo, .channel-legend .vrbo { background: #eee5ff; color: #67349d; }
+.channel-event.custom { background: #e2f5ee; color: #1d664a; }
+.channel-event.manual, .channel-legend .manual { background: #e9e9e9; color: #424242; }
+.channel-legend { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 22px; }
+.channel-legend span { border-radius: 6px; padding: 4px 8px; font-size: 12px; }
+.channel-legend .conflict { background: #fff0d4; color: #8e4400; }
+.channel-conflict-marker { display: block; margin-top: 3px; border-radius: 5px; background: #fff0d4; color: #8e4400; padding: 3px 5px; }
+.channel-card { margin: 20px 0; border: 1px solid var(--line); border-radius: 13px; padding: 20px; background: #fff; }
+.channel-card h3 { margin-top: 0; font-size: 19px; }
+.channel-connection, .channel-block { padding: 12px 0; border-top: 1px solid var(--line); }
+.channel-connection small { display: block; margin-top: 3px; color: var(--muted); }
+.channel-warning { color: #a93624 !important; }
+.channel-form { display: flex; flex-wrap: wrap; align-items: end; gap: 12px; margin-top: 15px; padding-top: 12px; border-top: 1px solid var(--line); }
+.channel-form h4 { flex-basis: 100%; margin: 0; }
+.channel-form label { display: flex; flex-direction: column; gap: 5px; font-size: 13px; }
+.channel-form label:has(input[type='checkbox']) { flex-direction: row; align-items: center; }
+.channel-notice { background: #e8f7ed; color: #165c38; border-radius: 8px; padding: 10px 12px; }
+.channel-warning-banner { background: #fff0d4; color: #744200; border-radius: 8px; padding: 10px 12px; }
+.channel-export-url { display: block; overflow-wrap: anywhere; margin: 12px 0; font-size: 12px; }
+@media (max-width: 650px) { .channel-manager { padding: 20px 12px 50px; }.channel-heading { align-items: flex-start; }.channel-form label { width: 100%; }.channel-form input, .channel-form select { width: 100%; }.channel-weekdays, .channel-days { min-width: 700px; } }

@@ -14,9 +14,12 @@ import Stripe from 'stripe'
 import { pool } from './db.js'
 import { registerScheduledMessages } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
+import { registerCalendarRoutes } from './calendar-routes.js'
+import { startCalendarWorker } from './calendar-sync.js'
+import { availability, blockedPeriods, lockListing } from './calendar-availability.js'
 import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
 import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
-import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed } from './config.js'
+import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed, calendarSync } from './config.js'
 
 const app = express()
 export { app }
@@ -105,10 +108,28 @@ export async function completeStripeCheckout(session, dependencies = {}) {
   if (session.payment_status !== 'paid') return
   if (!reservationId && !draftId) throw new Error(`Stripe paid session ${session.id} has no reservationId or draftId`)
 
+  const priorCalendarRefund = await paymentPool.query('SELECT status, amount_cents, currency, payment_intent_id, draft_id, reservation_id FROM calendar_payment_reconciliations WHERE session_id = $1', [session.id])
+  if (priorCalendarRefund.rows[0]?.status === 'refunded') {
+    const recorded = priorCalendarRefund.rows[0]
+    const intent = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent?.id
+    if (Number(recorded.amount_cents) !== session.amount_total || recorded.currency.trim().toLowerCase() !== session.currency ||
+        recorded.payment_intent_id !== intent || (recorded.draft_id && recorded.draft_id !== draftId) ||
+        (recorded.reservation_id && reservationId && recorded.reservation_id !== reservationId)) throw new Error(`Stripe refunded session ${session.id} metadata mismatch`)
+    return
+  }
+
   const client = await paymentPool.connect()
   let emailData
   try {
     await client.query('BEGIN')
+    // The same listing lock is taken by calendar imports and booking creation.
+    const listingToLock = await client.query(`
+      SELECT r.listing_id FROM payment_transactions p JOIN reservations r ON r.id = p.reservation_id
+        WHERE p.provider = 'stripe' AND p.provider_payment_id = $1
+      UNION ALL SELECT (payload->>'listingId')::uuid FROM checkout_drafts WHERE id = $2::uuid
+      UNION ALL SELECT listing_id FROM reservations WHERE id = $3::uuid LIMIT 1`,
+      [session.id, draftId || null, reservationId || null])
+    if (listingToLock.rows[0]) await lockListing(client, listingToLock.rows[0].listing_id)
     const { rows: existingPayments } = await client.query(
       `SELECT reservation_id FROM payment_transactions
        WHERE provider = 'stripe' AND provider_payment_id = $1 AND status = 'paid'
@@ -127,6 +148,12 @@ export async function completeStripeCheckout(session, dependencies = {}) {
       if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
       reservationId = draft.reservation_id
       if (!reservationId) {
+        const status = await availability(client, data.listingId, data.checkIn, data.checkOut)
+        if (!status.available) {
+          const error = new Error(`Stripe paid session ${session.id} has unavailable calendar dates`)
+          error.code = 'CALENDAR_UNAVAILABLE'
+          throw error
+        }
         const result = await client.query(
           `INSERT INTO reservations (listing_id, guest_id, check_in, check_out, guests, price_per_night, service_fee, cleaning_fee, total_amount, status)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'confirmed') RETURNING id`,
@@ -167,6 +194,15 @@ export async function completeStripeCheckout(session, dependencies = {}) {
     if (session.amount_total !== expectedAmount || session.currency !== 'eur') {
       await client.query('ROLLBACK')
       throw new Error(`Stripe amount mismatch for reservation ${reservationId}`)
+    }
+
+    if (!existingPayments[0]?.reservation_id) {
+      const status = await availability(client, reservation.listing_id, dateOnly(reservation.check_in), dateOnly(reservation.check_out), { ignoreReservationId: reservation.id })
+      if (!status.available) {
+        const error = new Error(`Stripe paid session ${session.id} has unavailable calendar dates`)
+        error.code = 'CALENDAR_UNAVAILABLE'
+        throw error
+      }
     }
 
     if (reservation.status === 'pending') {
@@ -232,8 +268,29 @@ export async function completeStripeCheckout(session, dependencies = {}) {
   } catch (error) {
     await client.query('ROLLBACK')
     console.error('[Stripe] checkout reconciliation failed', JSON.stringify({ sessionId: session.id, eventPaymentIntent: session.payment_intent?.id ?? session.payment_intent ?? null, draftId: draftId ?? null, reservationId: reservationId ?? null, message: error.message }))
-    if (draftId && error.code === '23P01' && session.payment_intent) {
-      await paymentStripe.refunds.create({ payment_intent: typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id }, { idempotencyKey: `unavailable:${session.id}` })
+    if ((draftId || reservationId) && (error.code === '23P01' || error.code === 'CALENDAR_UNAVAILABLE') && session.payment_intent) {
+      const intentId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id
+      await paymentPool.query(`INSERT INTO calendar_payment_reconciliations
+        (session_id, payment_intent_id, draft_id, reservation_id, amount_cents, currency, reason)
+        VALUES ($1, $2, $3, $4, $5, $6, 'calendar_unavailable')
+        ON CONFLICT (session_id) DO NOTHING`, [session.id, intentId, draftId || null, reservationId || null, session.amount_total, session.currency.toUpperCase()])
+      const { rows: reconciliationRows } = await paymentPool.query('SELECT payment_intent_id, draft_id, reservation_id, amount_cents, currency FROM calendar_payment_reconciliations WHERE session_id = $1', [session.id])
+      const reconciliation = reconciliationRows[0]
+      if (reconciliation.payment_intent_id !== intentId || reconciliation.draft_id !== (draftId || null) ||
+          reconciliation.reservation_id !== (reservationId || null) || Number(reconciliation.amount_cents) !== session.amount_total ||
+          reconciliation.currency.trim().toLowerCase() !== session.currency) throw new Error(`Stripe calendar reconciliation metadata mismatch for ${session.id}`)
+      try {
+        const refund = await paymentStripe.refunds.create({ payment_intent: intentId }, { idempotencyKey: `unavailable:${session.id}` })
+        const refundSucceeded = refund?.status === 'succeeded'
+        await paymentPool.query(`UPDATE calendar_payment_reconciliations
+          SET status = $2, refund_id = $3, last_error = NULL, updated_at = now() WHERE session_id = $1`,
+        [session.id, refundSucceeded ? 'refunded' : 'pending', refund?.id || null])
+        if (!refundSucceeded) throw Object.assign(new Error(`Stripe refund ${refund?.id || 'unknown'} requires reconciliation`), { code: 'REFUND_PENDING' })
+      } catch (refundError) {
+        if (refundError.code !== 'REFUND_PENDING') await paymentPool.query(`UPDATE calendar_payment_reconciliations
+          SET status = 'error', last_error = $2, updated_at = now() WHERE session_id = $1`, [session.id, refundError.code || 'refund_failed'])
+        throw refundError
+      }
     }
     throw error
   } finally {
@@ -721,10 +778,12 @@ const listingFiltersSchema = z.object({
   category: z.string().trim().max(80).optional(),
   q: z.string().trim().max(120).optional(),
   maxPrice: z.coerce.number().positive().max(100000).optional(),
-})
+  checkIn: z.iso.date().optional(),
+  checkOut: z.iso.date().optional(),
+}).refine((value) => (!value.checkIn && !value.checkOut) || (value.checkIn && value.checkOut && value.checkOut > value.checkIn), { message: 'Dates invalides.' })
 
 app.get('/api/listings', validate(listingFiltersSchema, 'query'), asyncRoute(async (req, res) => {
-  const { category, q, maxPrice } = req.validatedQuery
+  const { category, q, maxPrice, checkIn, checkOut } = req.validatedQuery
   const conditions = ["l.status = 'published'"]
   const params = []
   if (category) {
@@ -739,6 +798,16 @@ app.get('/api/listings', validate(listingFiltersSchema, 'query'), asyncRoute(asy
     params.push(maxPrice)
     conditions.push(`l.price_per_night <= $${params.length}`)
   }
+  if (checkIn && checkOut) {
+    params.push(checkIn, checkOut)
+    const start = params.length - 1
+    const end = params.length
+    conditions.push(`NOT EXISTS (SELECT 1 FROM reservations r WHERE r.listing_id = l.id AND r.status IN ('pending', 'confirmed') AND (r.expires_at IS NULL OR r.expires_at > now()) AND r.check_in < $${end}::date AND r.check_out > $${start}::date)`)
+    conditions.push(`NOT EXISTS (SELECT 1 FROM calendar_external_events e JOIN calendar_connections c ON c.id = e.connection_id WHERE c.listing_id = l.id AND c.enabled AND e.active AND e.check_in < $${end}::date AND e.check_out > $${start}::date)`)
+    conditions.push(`NOT EXISTS (SELECT 1 FROM calendar_manual_blocks b WHERE b.listing_id = l.id AND b.check_in < $${end}::date AND b.check_out > $${start}::date)`)
+    params.push(calendarSync.staleAfterMinutes)
+    conditions.push(`NOT EXISTS (SELECT 1 FROM calendar_connections c WHERE c.listing_id = l.id AND c.enabled AND (c.last_success_at IS NULL OR c.last_success_at < now() - ($${params.length}::integer * interval '1 minute')))`)
+  }
   const { rows } = await pool.query(
      `${listingSelect} WHERE ${conditions.join(' AND ')} GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`,
     params,
@@ -747,16 +816,9 @@ app.get('/api/listings', validate(listingFiltersSchema, 'query'), asyncRoute(asy
 }))
 
 app.get('/api/listings/:listingId/availability', validateUuidParam('listingId'), asyncRoute(async (req, res) => {
-  const { rows } = await pool.query(
-    `SELECT check_in, check_out
-     FROM reservations
-     WHERE listing_id = $1
-       AND status IN ('pending', 'confirmed')
-       AND check_out >= CURRENT_DATE
-     ORDER BY check_in`,
-    [req.params.listingId],
-  )
-  res.json({ blocked: rows.map((row) => ({ checkIn: dateOnly(row.check_in), checkOut: dateOnly(row.check_out) })) })
+  const blocked = await blockedPeriods(pool, req.params.listingId)
+  res.json({ blocked, stale: (await pool.query(`SELECT 1 FROM calendar_connections WHERE listing_id = $1 AND enabled AND
+    (last_success_at IS NULL OR last_success_at < now() - ($2::integer * interval '1 minute')) LIMIT 1`, [req.params.listingId, calendarSync.staleAfterMinutes])).rowCount > 0 })
 }))
 
 const createListingSchema = z.object({
@@ -830,7 +892,7 @@ app.get('/api/calendars/access', requireAuth, asyncRoute(async (req, res) => {
 
 app.get(['/api/admin/calendars', '/api/calendars'], requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query("SELECT (role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL) AS superhost FROM users WHERE id = $1", [req.userId, [...privilegedRoles]])
-  const allListings = rows[0]?.superhost === true
+  const allListings = rows[0]?.superhost === true && (await pool.query("SELECT role FROM users WHERE id = $1", [req.userId])).rows[0]?.role === 'admin'
   const [listingResult, reservationResult] = await Promise.all([
     pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id = $2::uuid) GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`, [allListings, req.userId]),
     pool.query(
@@ -855,6 +917,7 @@ app.get(['/api/admin/calendars', '/api/calendars'], requireAuth, asyncRoute(asyn
       status: row.status,
       total: Number(row.total_amount),
     })),
+    blocked: (await Promise.all(listingResult.rows.map(async (row) => ({ listingId: row.id, periods: await blockedPeriods(pool, row.id) })))).flatMap(({ listingId, periods }) => periods.map((period) => ({ ...period, listingId }))),
   })
 }))
 
@@ -1029,7 +1092,7 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
     await client.query('BEGIN')
     const listingResult = await client.query(
       `SELECT id, host_id, price_per_night, cleaning_fee, max_guests FROM listings
-       WHERE id = $1 AND status = 'published' FOR SHARE`,
+       WHERE id = $1 AND status = 'published' FOR UPDATE`,
       [listingId],
     )
     const listing = listingResult.rows[0]
@@ -1078,13 +1141,10 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
     const cleaningFee = Number(listing.cleaning_fee)
     const addonTotalCents = selectedAddons.reduce((sum, addon) => sum + Math.round(addon.price * 100) * addon.quantity, 0)
     const addonTotal = addonTotalCents / 100
-    const conflict = await client.query(
-      "SELECT 1 FROM reservations WHERE listing_id = $1 AND status IN ('pending', 'confirmed') AND check_in < $3::date AND check_out > $2::date",
-      [listingId, checkIn, checkOut],
-    )
-    if (conflict.rowCount) {
+    const status = await availability(client, listingId, checkIn, checkOut)
+    if (!status.available) {
       await client.query('ROLLBACK')
-      return res.status(409).json({ error: 'Ces dates ne sont plus disponibles.' })
+      return res.status(409).json({ error: status.reason === 'stale' ? 'Calendrier externe obsolète : réservation temporairement suspendue.' : 'Ces dates ne sont plus disponibles.' })
     }
     if (!stripe) throw new Error('Stripe unavailable')
     const total = subtotal + serviceFee + cleaningFee + addonTotal
@@ -1121,7 +1181,7 @@ app.post('/api/bookings/:bookingId/checkout', requireAuth, validateUuidParam('bo
   if (!stripe) return res.status(503).json({ error: 'Le paiement Stripe n’est pas encore configuré.' })
 
   const { rows } = await pool.query(
-    `SELECT r.id, r.total_amount, r.status, r.expires_at, l.title, u.email
+    `SELECT r.id, r.listing_id, r.check_in, r.check_out, r.total_amount, r.status, r.expires_at, l.title, u.email
      FROM reservations r
      JOIN listings l ON l.id = r.listing_id
      JOIN users u ON u.id = r.guest_id
@@ -1158,6 +1218,14 @@ app.post('/api/bookings/:bookingId/checkout', requireAuth, validateUuidParam('bo
     })),
   ]
 
+  const checkClient = await pool.connect()
+  try {
+    await checkClient.query('BEGIN')
+    await lockListing(checkClient, reservation.listing_id)
+    const checked = await availability(checkClient, reservation.listing_id, dateOnly(reservation.check_in), dateOnly(reservation.check_out), { ignoreReservationId: reservation.id })
+    if (!checked.available) { await checkClient.query('ROLLBACK'); return res.status(409).json({ error: 'Ces dates ne sont plus disponibles.' }) }
+    await checkClient.query('COMMIT')
+  } catch (error) { await checkClient.query('ROLLBACK'); throw error } finally { checkClient.release() }
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',
     ui_mode: 'embedded_page',
@@ -1382,10 +1450,13 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+registerCalendarRoutes(app, requireAuth, asyncRoute)
+const calendarWorkerTimer = startCalendarWorker()
 export async function stopBackgroundTasksForTests() {
   if (process.env.NODE_ENV !== 'test') throw new Error('Test-only shutdown refused')
   clearInterval(reservationExpiryTimer)
   clearInterval(scheduledMessagesTimer)
+  clearInterval(calendarWorkerTimer)
   await initialReservationExpiry
 }
 app.use('/api', (_req, res) => res.status(404).json({ error: 'Route API introuvable.' }))
@@ -1404,6 +1475,7 @@ if (process.env.APP_ENV === 'production') {
   if (!initialized.rows[0].marker || !(await pool.query('SELECT 1 FROM production_initialization WHERE id=true')).rowCount) {
     clearInterval(reservationExpiryTimer)
     clearInterval(scheduledMessagesTimer)
+    clearInterval(calendarWorkerTimer)
     await initialReservationExpiry
     await pool.end()
     throw new Error('Production database initialization is required before serving traffic')
@@ -1417,6 +1489,7 @@ const server = process.env.NODE_ENV === 'test' && process.env.STAYCRAFT_TEST_NO_
 async function shutdown() {
   clearInterval(reservationExpiryTimer)
   clearInterval(scheduledMessagesTimer)
+  clearInterval(calendarWorkerTimer)
   server?.close()
   await pool.end()
 }
