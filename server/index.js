@@ -886,13 +886,13 @@ app.get('/api/admin/listings', requireAuth, requireSuperhost, asyncRoute(async (
 }))
 
 app.get('/api/calendars/access', requireAuth, asyncRoute(async (req, res) => {
-  const { rows } = await pool.query("SELECT EXISTS (SELECT 1 FROM listings WHERE host_id = $1 AND status <> 'archived') AS allowed", [req.userId])
+  const { rows } = await pool.query("SELECT (u.role = ANY($2::text[]) AND u.is_active AND u.email_verified_at IS NOT NULL) OR EXISTS (SELECT 1 FROM listings WHERE host_id = u.id AND status <> 'archived') AS allowed FROM users u WHERE u.id = $1", [req.userId, [...privilegedRoles]])
   res.json({ allowed: rows[0].allowed })
 }))
 
 app.get(['/api/admin/calendars', '/api/calendars'], requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query("SELECT (role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL) AS superhost FROM users WHERE id = $1", [req.userId, [...privilegedRoles]])
-  const allListings = rows[0]?.superhost === true && (await pool.query("SELECT role FROM users WHERE id = $1", [req.userId])).rows[0]?.role === 'admin'
+  const allListings = rows[0]?.superhost === true
   const [listingResult, reservationResult] = await Promise.all([
     pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id = $2::uuid) GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`, [allListings, req.userId]),
     pool.query(

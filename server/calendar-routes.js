@@ -5,7 +5,7 @@ import { pool } from './db.js'
 import { blockedPeriods, lockListing } from './calendar-availability.js'
 import { encryptUrl, exportCalendar, fetchCalendar, hashToken, parseCalendar, validateCalendarUrl } from './calendar-ical.js'
 import { syncCalendarConnection } from './calendar-sync.js'
-import { calendarSync } from './config.js'
+import { calendarSync, privilegedRoles } from './config.js'
 
 const uuid = z.uuid()
 const connectionInput = z.object({
@@ -20,7 +20,7 @@ const responseError = (res, error) => res.status(400).json({ error: error instan
 async function ownsListing(userId, listingId) {
   const { rowCount } = await pool.query(`SELECT 1 FROM listings l JOIN users u ON u.id = $1
     WHERE l.id = $2 AND l.status <> 'archived' AND u.is_active AND u.email_verified_at IS NOT NULL
-      AND (l.host_id = u.id OR u.role = 'admin')`, [userId, listingId])
+      AND (l.host_id = u.id OR u.role = ANY($3::text[]))`, [userId, listingId, [...privilegedRoles]])
   return rowCount > 0
 }
 
@@ -28,7 +28,7 @@ async function ownedConnection(userId, id) {
   const { rows } = await pool.query(`SELECT c.*, l.calendar_timezone FROM calendar_connections c
     JOIN listings l ON l.id = c.listing_id JOIN users u ON u.id = $1
     WHERE c.id = $2 AND l.status <> 'archived' AND u.is_active AND u.email_verified_at IS NOT NULL
-      AND (l.host_id = u.id OR u.role = 'admin')`, [userId, id])
+      AND (l.host_id = u.id OR u.role = ANY($3::text[]))`, [userId, id, [...privilegedRoles]])
   return rows[0]
 }
 
@@ -46,21 +46,21 @@ export function registerCalendarRoutes(app, requireAuth, asyncRoute) {
         (SELECT count(*)::integer FROM calendar_external_events e WHERE e.connection_id = c.id AND e.active) AS event_count
         FROM calendar_connections c JOIN listings l ON l.id = c.listing_id JOIN users u ON u.id = $1
         WHERE l.status <> 'archived' AND u.is_active AND u.email_verified_at IS NOT NULL
-        AND (l.host_id = u.id OR u.role = 'admin') ORDER BY c.created_at DESC`, [req.userId, calendarSync.staleAfterMinutes]),
+        AND (l.host_id = u.id OR u.role = ANY($3::text[])) ORDER BY c.created_at DESC`, [req.userId, calendarSync.staleAfterMinutes, [...privilegedRoles]]),
       pool.query(`SELECT e.id, c.listing_id, c.platform, e.check_in, e.check_out, e.connection_id
         FROM calendar_external_events e JOIN calendar_connections c ON c.id = e.connection_id
         JOIN listings l ON l.id = c.listing_id JOIN users u ON u.id = $1
         WHERE e.active AND c.enabled AND l.status <> 'archived' AND u.is_active AND u.email_verified_at IS NOT NULL
-        AND (l.host_id = u.id OR u.role = 'admin')`, [req.userId]),
+        AND (l.host_id = u.id OR u.role = ANY($2::text[]))`, [req.userId, [...privilegedRoles]]),
       pool.query(`SELECT b.id, b.listing_id, b.check_in, b.check_out, b.kind, b.note FROM calendar_manual_blocks b
         JOIN listings l ON l.id = b.listing_id JOIN users u ON u.id = $1
         WHERE l.status <> 'archived' AND u.is_active AND u.email_verified_at IS NOT NULL
-        AND (l.host_id = u.id OR u.role = 'admin')`, [req.userId]),
+        AND (l.host_id = u.id OR u.role = ANY($2::text[]))`, [req.userId, [...privilegedRoles]]),
       pool.query(`SELECT cf.id, cf.listing_id, cf.source_type, cf.source_id, cf.other_type, cf.other_id,
         cf.status, cf.classification, cf.resolution_note, cf.created_at FROM calendar_conflicts cf
         JOIN listings l ON l.id = cf.listing_id JOIN users u ON u.id = $1
         WHERE l.status <> 'archived' AND u.is_active AND u.email_verified_at IS NOT NULL
-        AND (l.host_id = u.id OR u.role = 'admin') ORDER BY cf.created_at DESC LIMIT 500`, [req.userId]),
+        AND (l.host_id = u.id OR u.role = ANY($2::text[])) ORDER BY cf.created_at DESC LIMIT 500`, [req.userId, [...privilegedRoles]]),
     ])
     res.json({ capabilities: { syncEnabled: calendarSync.enabled }, connections: connections.rows, events: events.rows, blocks: blocks.rows, conflicts: conflicts.rows })
   }))

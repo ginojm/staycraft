@@ -37,3 +37,55 @@
 .channel-warning-banner { background: #fff0d4; color: #744200; border-radius: 8px; padding: 10px 12px; }
 .channel-export-url { display: block; overflow-wrap: anywhere; margin: 12px 0; font-size: 12px; }
 @media (max-width: 650px) { .channel-manager { padding: 20px 12px 50px; }.channel-heading { align-items: flex-start; }.channel-form label { width: 100%; }.channel-form input, .channel-form select { width: 100%; }.channel-weekdays, .channel-days { min-width: 700px; } }
+
+/* The central calendar inherits the original host calendar's surfaces and spacing. */
+.host-calendar-content .channel-manager { max-width: none; margin: 0; padding: 0; }
+.channel-heading { align-items: flex-end; margin-bottom: 24px; }
+.channel-heading h2 { font-family: var(--font-family); font-size: 28px; font-weight: 600; }
+.channel-heading p { margin: 0; font-size: 12px; }
+.channel-actions button { border-radius: 999px; color: var(--forest); font: inherit; font-size: 11px; }
+.channel-actions button[aria-pressed='true'] { background: var(--forest); color: #fff; }
+.channel-workspace { display: grid; grid-template-columns: minmax(0, 1fr) 330px; gap: 20px; align-items: start; }
+.channel-workspace:not(:has(.host-calendar-details)) { grid-template-columns: minmax(0, 1fr); }
+.channel-calendar { min-width: 0; border-radius: 15px; }
+.channel-main-days { position: relative; }
+.channel-period-layer { position: absolute; inset: 0; z-index: 2; pointer-events: none; }
+.channel-period-block { position: absolute; display: flex; align-items: center; gap: 7px; height: 28px; min-width: 0; padding: 4px 9px; border: 0; border-radius: 0; box-sizing: border-box; color: #fff; cursor: pointer; font: inherit; font-size: 11px; text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; pointer-events: auto; }
+.channel-period-block.round-start { border-top-left-radius: 6px; border-bottom-left-radius: 6px; }
+.channel-period-block.round-end { border-top-right-radius: 6px; border-bottom-right-radius: 6px; }
+.channel-period-block img { width: 20px; height: 20px; flex: none; border-radius: 50%; object-fit: cover; }
+.channel-period-initials { display: inline-grid; place-items: center; width: 20px; height: 20px; flex: none; border-radius: 50%; background: #fff; color: var(--forest); font-size: 9px; font-weight: 700; }
+.channel-period-guest-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.channel-period-block:focus-visible { outline: 2px solid var(--forest); outline-offset: 2px; }
+.channel-weekdays, .channel-days { grid-template-columns: repeat(7, minmax(0, 1fr)); }
+.channel-weekdays { border-bottom: 1px solid var(--line); background: #fafaf8; }
+.channel-weekdays span { padding: 13px 10px; background: transparent; color: var(--muted); font-size: 11px; text-align: right; }
+.channel-day { min-height: 117px; min-width: 0; padding: 12px 8px 8px; background: #fff; border-color: var(--line); }
+.channel-day:nth-child(7n) { border-right: 0; }
+.channel-day.today { outline: none; }
+.channel-day.today > strong { display: inline-grid; place-items: center; width: 25px; height: 25px; border-radius: 50%; background: var(--gold); color: #fff; }
+.channel-day > strong { width: 25px; height: 25px; font-size: 13px; }
+.channel-day-price { display: block; margin: 10px 0 4px; color: var(--muted); font-size: 11px; }
+.channel-event { display: flex; align-items: center; gap: 5px; width: 100%; min-height: 27px; padding: 4px 7px; border: 0; border-radius: 6px; color: #fff !important; cursor: pointer; font: inherit; font-size: 10px; text-align: left; }
+.channel-event img { width: 18px; height: 18px; flex: none; border-radius: 50%; object-fit: cover; }
+.channel-day:not(.compact) .channel-event { position: relative; z-index: 1; margin: 3px 0; }
+.channel-day:not(.compact) .channel-event.continues-before { width: calc(100% + 8px); margin-left: -8px; padding-left: 8px; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.channel-day:not(.compact) .channel-event.continues-after { width: calc(100% + 8px); border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.channel-day:not(.compact) .channel-event.continues-before.continues-after { width: calc(100% + 16px); }
+.channel-event:focus-visible { outline: 2px solid var(--forest); outline-offset: 2px; }
+.channel-year { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; padding: 14px; background: #fafaf8; }
+.channel-mini-month { min-width: 0; padding: 12px; border: 1px solid var(--line); border-radius: 13px; background: #fff; }
+.channel-mini-month h3 { margin: 0 0 8px; font-family: var(--font-family); font-size: 17px; font-weight: 600; text-transform: capitalize; }
+.channel-mini-month .channel-weekdays, .channel-mini-month .channel-days { min-width: 0; }
+.channel-mini-month .channel-weekdays span { padding: 3px; text-align: center; font-size: 9px; }
+.channel-day.compact { min-height: 36px; height: 36px; padding: 3px; overflow: hidden; }
+.channel-day.compact > strong { width: auto; height: auto; font-size: 10px; }
+.channel-day.compact .channel-event { display: inline-block; width: 6px; min-height: 6px; height: 6px; margin: 2px 2px 0 0; padding: 0; border-radius: 50%; color: transparent !important; font-size: 0; vertical-align: top; }
+.channel-day.compact .channel-event img, .channel-day.compact .channel-conflict-marker { display: none; }
+.channel-legend { align-items: center; gap: 12px; margin: 14px 0 25px; }
+.channel-legend label { display: inline-flex; align-items: center; gap: 5px; color: var(--muted); font-size: 11px; }
+.channel-legend .channel-swatch { display: inline-block; width: 11px; height: 11px; padding: 0; border-radius: 50%; }
+.channel-legend select { max-width: 82px; padding: 4px; border: 1px solid var(--line); border-radius: 7px; background: #fff; color: var(--ink); font-size: 11px; }
+.channel-card { border-radius: 15px; }
+@media (max-width: 1200px) { .channel-workspace { grid-template-columns: 1fr; }.channel-year { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 650px) { .host-calendar-content .channel-manager { padding: 0; }.channel-heading { align-items: flex-start; }.channel-day { min-height: 90px; }.channel-year { grid-template-columns: 1fr; }.channel-mini-month .channel-weekdays, .channel-mini-month .channel-days { min-width: 0; } }
