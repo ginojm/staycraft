@@ -1,0 +1,29 @@
+# Traefik - Channel Manager Staging
+
+http:
+  routers:
+    staycraft-staging-calendar-export:
+      entryPoints:
+        - websecure
+      rule: 'Host(`staycraft.demo.ginot-solutions.fr`) && PathRegexp(`^/api/calendars/export/[A-Za-z0-9_-]{43}\.ics$`) && (Method(`GET`) || Method(`HEAD`))'
+      priority: 10000
+      tls:
+        certResolver: letsencrypt
+      service: staycraft-staging@file
+      middlewares:
+        - staycraft-staging-calendar-export-headers
+      observability:
+        accessLogs: false
+        tracing: false
+        metrics: false
+
+  middlewares:
+    staycraft-staging-calendar-export-headers:
+      headers:
+        contentTypeNosniff: true
+        frameDeny: true
+        referrerPolicy: no-referrer
+        stsSeconds: 31536000
+        customResponseHeaders:
+          X-Robots-Tag: 'noindex, nofollow, noarchive'
+          Cache-Control: 'private, no-store'

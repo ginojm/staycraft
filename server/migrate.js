@@ -30,6 +30,7 @@ const migrationNames = [
   '020_payout_status.sql',
   '021_user_roles.sql',
   '022_email_verification.sql',
+  '023_channel_manager.sql',
 ]
 
 async function waitForDatabase() {

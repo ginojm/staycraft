@@ -19,7 +19,7 @@ export async function initializeProduction(client, apply = false) {
       throw new Error('Production database identity marker missing or mismatched')
     }
     const migrations = await client.query('SELECT count(*)::int AS count FROM schema_migrations')
-    if (migrations.rows[0].count !== 22) throw new Error('Expected exactly 22 applied migrations')
+    if (migrations.rows[0].count !== 23) throw new Error('Expected exactly 23 applied migrations')
     await client.query('CREATE TABLE IF NOT EXISTS production_initialization (id boolean PRIMARY KEY DEFAULT true CHECK (id), initialized_at timestamptz NOT NULL DEFAULT now())')
     const marked = await client.query('SELECT 1 FROM production_initialization WHERE id=true')
     const users = await client.query('SELECT id::text,email,role,password_hash,email_verified_at FROM users ORDER BY id FOR UPDATE')

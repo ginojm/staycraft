@@ -23,7 +23,7 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
     let emails = 0
     const refunds = new Set()
     const mockStripe = new Stripe('sk_test_mock_only')
-    mockStripe.refunds.create = async (_data, options) => { refunds.add(options.idempotencyKey) }
+    mockStripe.refunds.create = async (_data, options) => { refunds.add(options.idempotencyKey); return { id: 're_mock', status: 'succeeded' } }
     setStripeClientForTests(mockStripe)
     setBookingConfirmationForTests(async () => { emails++; return true })
     const dependencies = { pool, stripe: mockStripe, sendConfirmation: async () => { emails++; return true } }
@@ -55,6 +55,18 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
         const liveSignature = mockStripe.webhooks.generateTestHeaderString({ payload: liveEvent, secret: env.STRIPE_WEBHOOK_SECRET })
         const liveResponse = await fetch(`${base}/stripe/webhook`, { method: 'POST', headers: { 'content-type': 'application/json', 'stripe-signature': liveSignature }, body: liveEvent })
         assert.equal(liveResponse.status, 400)
+        const calendarConnection = randomUUID()
+        await pool.query(`INSERT INTO calendar_connections (id, listing_id, platform, name, encrypted_url, last_success_at)
+          VALUES ($1, $2, 'custom', 'Test', 'mock-only', now())`, [calendarConnection, payload.listingId])
+        await pool.query(`INSERT INTO calendar_external_events (connection_id, uid, check_in, check_out)
+          VALUES ($1, 'external-test', '2035-02-10', '2035-02-12')`, [calendarConnection])
+        const blockedBooking = await fetch(`${base}/bookings`, { method: 'POST', headers: { 'content-type': 'application/json', authorization: `Bearer ${token}` },
+          body: JSON.stringify({ listingId: payload.listingId, checkIn: '2035-02-10', checkOut: '2035-02-11', guests: 1 }) })
+        assert.equal(blockedBooking.status, 409)
+        const published = await fetch(`${base}/listings?checkIn=2035-02-10&checkOut=2035-02-11`)
+        assert.equal((await published.json()).listings.some((listing) => listing.id === payload.listingId), false)
+        const availability = await fetch(`${base}/listings/${payload.listingId}/availability`)
+        assert.equal((await availability.json()).blocked.some((period) => period.source === 'external'), true)
       } finally { await new Promise((resolve) => api.close(resolve)) }
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM reservations WHERE guest_id=$1',[guest])).rows[0].n, 1)
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM payment_transactions WHERE provider_payment_id=$1',[sessionId])).rows[0].n, 1)
@@ -72,8 +84,9 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
       await pool.query('INSERT INTO checkout_drafts (id,guest_id,payload,stripe_session_id) VALUES ($1,$2,$3,$4)', [competingDraft, guest, payload, competingSessionId])
       const conflictingPayment = { ...session, id: competingSessionId, metadata: { draftId: competingDraft } }
       await assert.rejects(completeStripeCheckout(conflictingPayment, dependencies))
-      await assert.rejects(completeStripeCheckout(conflictingPayment, dependencies))
+      await completeStripeCheckout(conflictingPayment, dependencies)
       assert.equal(refunds.size, 1, 'refund retries must reuse the same Stripe idempotency key')
+      assert.equal((await pool.query('SELECT status FROM calendar_payment_reconciliations WHERE session_id = $1', [competingSessionId])).rows[0].status, 'refunded')
       assert.equal((await pool.query('SELECT reservation_id FROM checkout_drafts WHERE id=$1', [competingDraft])).rows[0].reservation_id, null)
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM reservations WHERE guest_id=$1',[guest])).rows[0].n, 1)
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM payment_transactions WHERE reservation_id IN (SELECT id FROM reservations WHERE guest_id=$1)',[guest])).rows[0].n, 1)
