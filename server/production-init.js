@@ -1,5 +1,6 @@
 import 'dotenv/config'
 import { pathToFileURL } from 'node:url'
+import { expectedMigrationNames, verifyMigrationHistory } from './migration-manifest.js'
 
 const userIds = Array.from({ length: 12 }, (_, i) => `10000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
 const listingIds = Array.from({ length: 12 }, (_, i) => `20000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
@@ -18,8 +19,18 @@ export async function initializeProduction(client, apply = false) {
         identity.rows[0].database_comment !== 'staycraft:production-initialization-allowed') {
       throw new Error('Production database identity marker missing or mismatched')
     }
-    const migrations = await client.query('SELECT count(*)::int AS count FROM schema_migrations')
-    if (migrations.rows[0].count !== 23) throw new Error('Expected exactly 23 applied migrations')
+    const migrations = await client.query('SELECT name FROM schema_migrations ORDER BY applied_at, name')
+    verifyMigrationHistory(migrations.rows, expectedMigrationNames(), { complete: true })
+    const schema = await client.query(`SELECT
+      to_regclass('users') IS NOT NULL AS users,
+      to_regclass('listings') IS NOT NULL AS listings,
+      to_regclass('calendar_connections') IS NOT NULL AS channel_manager,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+        AND table_name='listings' AND column_name='calendar_timezone') AS calendar_timezone,
+      EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
+        AND table_name='scheduled_messages' AND column_name='send_time'
+        AND data_type='time without time zone' AND is_nullable='YES' AND column_default IS NULL) AS scheduled_send_time`)
+    if (Object.values(schema.rows[0]).some((valid) => !valid)) throw new Error('Production schema incompatible with applied migrations')
     await client.query('CREATE TABLE IF NOT EXISTS production_initialization (id boolean PRIMARY KEY DEFAULT true CHECK (id), initialized_at timestamptz NOT NULL DEFAULT now())')
     const marked = await client.query('SELECT 1 FROM production_initialization WHERE id=true')
     const users = await client.query('SELECT id::text,email,role,password_hash,email_verified_at FROM users ORDER BY id FOR UPDATE')

@@ -531,7 +531,7 @@ async function expireUnpaidReservations() {
     )
     if (rowCount) console.log(`Expired ${rowCount} unpaid reservation(s)`)
   } catch (error) {
-    console.error('Unable to expire unpaid reservations:', error)
+    console.error('Unable to expire unpaid reservations:', { code: error.code ?? 'expiry_error' })
   }
 }
 
@@ -749,7 +749,7 @@ app.get('/api/auth/google/callback', asyncRoute(async (req, res) => {
     )
     return res.redirect(googleResultUrl('google_code', code))
   } catch (error) {
-    console.error('Google OAuth callback failed:', error)
+    console.error('Google OAuth callback failed:', { code: error.code ?? 'oauth_error' })
     return res.redirect(googleResultUrl('auth_error', 'google_failed'))
   }
 }))
@@ -1169,7 +1169,7 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
     res.status(201).json({ clientSecret: session.client_secret })
   } catch (error) {
     await client.query('ROLLBACK')
-    console.error('Checkout creation failed:', error)
+    console.error('Checkout creation failed:', { code: error.code ?? 'checkout_error' })
     return res.status(502).json({ error: 'Un incident est survenu lors du paiement de votre réservation, veuillez réessayer de nouveau. Votre réservation n’a pas été confirmée.' })
   } finally {
     client.release()
@@ -1466,7 +1466,7 @@ app.get('/{*path}', (_req, res) => res.sendFile(join(distDirectory, 'index.html'
 
 app.use((error, _req, res, _next) => {
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Corps JSON invalide.' })
-  console.error('API request failed:', error)
+  console.error('API request failed:', { code: error.code ?? 'api_error' })
   res.status(500).json({ error: 'Une erreur serveur est survenue.' })
 })
 

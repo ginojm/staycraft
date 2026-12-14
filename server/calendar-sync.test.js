@@ -111,7 +111,7 @@ test('calendar sync is atomic, conservative, owner-isolated and blocks booking d
       await pool.end()
     }
   } finally {
-    await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`)
+    await admin.query(`DROP DATABASE IF EXISTS "${database}"`)
     await admin.end()
   }
 })

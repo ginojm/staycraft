@@ -1,9 +1,10 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
-import { readdir, readFile } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import { spawnSync } from 'node:child_process'
 import pg from 'pg'
+import { expectedMigrationNames } from './migration-manifest.js'
 
 const counts = async (client) => {
   const { rows } = await client.query(`SELECT
@@ -19,7 +20,9 @@ test('migration 023 upgrades existing staging and initialized production as data
   await admin.connect()
   const created = []
   try {
-    for (const environment of ['staging', 'production']) {
+    const files = expectedMigrationNames()
+    assert.equal(files[22], '023_channel_manager.sql', 'migration 023 must keep its historical position')
+    for (const environment of ['staging', 'production']) for (const baseCount of [22, 23]) {
       const suffix = randomUUID().replaceAll('-', '')
       const name = `staycraft_channel_${suffix}`
       const role = `staycraft_app_${suffix}`
@@ -37,9 +40,7 @@ test('migration 023 upgrades existing staging and initialized production as data
         const privilege = await client.query('SELECT rolsuper, rolcreatedb, rolcreaterole FROM pg_roles WHERE rolname=current_user')
         assert.deepEqual(privilege.rows[0], { rolsuper: false, rolcreatedb: false, rolcreaterole: false })
         await client.query('CREATE TABLE schema_migrations (name text primary key, applied_at timestamptz not null default now())')
-        const files = (await readdir(new URL('./migrations/', import.meta.url))).filter((file) => /^\d{3}_.*\.sql$/.test(file)).sort()
-        assert.equal(files.length, 23)
-        for (const file of files.slice(0, 22)) {
+        for (const file of files.slice(0, baseCount)) {
           await client.query('BEGIN')
           try {
             await client.query(await readFile(new URL(`./migrations/${file}`, import.meta.url), 'utf8'))
@@ -47,7 +48,7 @@ test('migration 023 upgrades existing staging and initialized production as data
             await client.query('COMMIT')
           } catch (error) { await client.query('ROLLBACK'); throw error }
         }
-        assert.equal((await client.query('SELECT count(*)::int AS n FROM schema_migrations')).rows[0].n, 22)
+        assert.equal((await client.query('SELECT count(*)::int AS n FROM schema_migrations')).rows[0].n, baseCount)
         assert.equal((await client.query("SELECT count(*)::int AS n FROM pg_extension WHERE extname='btree_gist'")).rows[0].n, 1)
         if (environment === 'production') {
           await client.query('DELETE FROM listing_amenities')
@@ -79,7 +80,7 @@ test('migration 023 upgrades existing staging and initialized production as data
       await check.connect()
       try {
         assert.deepEqual(await counts(check), before)
-        assert.equal((await check.query('SELECT count(*)::int AS n FROM schema_migrations')).rows[0].n, 23)
+        assert.deepEqual((await check.query('SELECT name FROM schema_migrations ORDER BY applied_at, name')).rows.map((row) => row.name), files)
         assert.equal((await check.query("SELECT to_regclass('public.calendar_connections') AS name")).rows[0].name, 'calendar_connections')
         if (environment === 'production') assert.equal((await check.query('SELECT count(*)::int AS n FROM production_initialization WHERE id=true')).rows[0].n, 1)
       } finally { await check.end() }
