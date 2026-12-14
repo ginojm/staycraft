@@ -31,6 +31,8 @@ const migrationNames = [
   '021_user_roles.sql',
   '022_email_verification.sql',
   '023_channel_manager.sql',
+  '024_scheduled_message_send_time.sql',
+  '025_scheduled_message_immediate.sql',
 ]
 
 async function waitForDatabase() {

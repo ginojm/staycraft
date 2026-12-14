@@ -166,6 +166,7 @@ main { flex: 1; width: 100%; }
 .trip-total strong { font-size: 15px; }
 
 .message-count { background: var(--gold); color: var(--black); }
+.message-received-status { display: inline-block; margin-left: 5px; padding: 3px 6px; border-radius: 6px; background: var(--gold); color: var(--black); font-size: 9px; font-weight: 700; }
 .messages-section { padding-top: 35px; }
 .messages-page { min-height: 650px; }
 .messages-heading { display: flex; align-items: flex-end; justify-content: space-between; gap: 24px; margin-bottom: 24px; }
@@ -196,7 +197,7 @@ main { flex: 1; width: 100%; }
 .conversation-topline small { color: var(--muted); font-size: 9px; white-space: nowrap; }
 .conversation-property, .conversation-preview { overflow: hidden; color: var(--muted); font-size: 9px; text-overflow: ellipsis; white-space: nowrap; }
 .conversation-preview { color: rgba(0,0,0,.7); }
-.unread-badge { display: grid; place-items: center; width: 18px; height: 18px; margin-top: 9px; border-radius: 50%; background: var(--gold); font-size: 9px; font-weight: 700; }
+.unread-badge { display: inline-flex; align-items: center; gap: 4px; margin-top: 7px; padding: 4px 6px; border-radius: 9px; background: var(--gold); font-size: 9px; font-weight: 700; white-space: nowrap; }
 .conversation-panel { display: flex; min-width: 0; flex-direction: column; background: #fff; }
 .conversation-header { display: flex; align-items: center; gap: 12px; padding: 18px 22px; border-bottom: 1px solid var(--line); }
 .conversation-header > div { flex: 1; min-width: 0; }

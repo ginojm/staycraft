@@ -307,6 +307,7 @@ function App() {
   const [accountOpen, setAccountOpen] = useState(false)
   const [view, setView] = useState<'stays' | 'trips' | 'messages' | 'calendars'>('stays')
   const [conversations, setConversations] = useState<Conversation[]>([])
+  const unreadConversationCount = conversations.filter((conversation) => conversation.unread > 0).length
   const [activeConversationId, setActiveConversationId] = useState('')
   const [inboxRevision, setInboxRevision] = useState(0)
   const lastUnreadTotal = useRef<number | null>(null)
@@ -853,7 +854,7 @@ function App() {
           <button className={`nav-link ${view === 'stays' && !favoritesOnly ? 'active' : ''}`} onClick={resetFilters}>Séjours</button>
           <button className={`nav-link ${favoritesOnly ? 'active' : ''}`} onClick={openFavorites}>Mes favoris <span className="nav-count">{favorites.length}</span></button>
            {canUseCalendars && <button className={`nav-link ${view === 'calendars' ? 'active' : ''}`} onClick={() => { setView('calendars'); setAccountOpen(false) }}>Calendriers</button>}
-          <button className={`nav-link ${view === 'messages' ? 'active' : ''}`} onClick={openMessages}>Messages <span className="nav-count message-count">{conversations.reduce((total, conversation) => total + conversation.unread, 0)}</span></button>
+          <button className={`nav-link ${view === 'messages' ? 'active' : ''}`} onClick={openMessages}>Messages <span className="nav-count message-count">{unreadConversationCount}</span>{unreadConversationCount > 0 && <span className="message-received-status">Reçu</span>}</button>
         </nav>
 
         <div className="header-actions">
@@ -872,7 +873,7 @@ function App() {
                 <button onClick={openTrips}>Mes voyages <span>{bookings.length}</span></button>
                  {canUseCalendars && <button onClick={() => { setAccountOpen(false); setView('calendars') }}>Calendriers</button>}
                 <button onClick={openFavorites}>Mes favoris <span>{favorites.length}</span></button>
-                <button onClick={openMessages}>Messages <span>{conversations.reduce((total, conversation) => total + conversation.unread, 0)}</span></button>
+                <button onClick={openMessages}>Messages <span>{unreadConversationCount > 0 ? `Reçu · ${unreadConversationCount}` : '0'}</span></button>
                 <div className="menu-divider" />
                 <button onClick={() => { setAccountOpen(false); openHost() }}>Devenir hôte</button>
                 {isSuperhost && <button onClick={() => { setAccountOpen(false); openHost() }}>Créer une annonce</button>}
@@ -1140,7 +1141,7 @@ function MessagesPanel({
               <button className={`conversation-item ${activeConversationId === conversation.id ? 'active' : ''}`} key={conversation.id} onClick={() => onSelectConversation(conversation.id)}>
                 <span className="conversation-avatar-wrap"><span className="conversation-avatar" style={{ background: conversation.avatar }}>{conversation.avatarUrl ? <img src={conversation.avatarUrl} alt="" /> : conversation.guestInitials}</span><img className="conversation-property-thumb" src={photoUrl(conversation.propertyImage, 120)} alt="" /></span>
                 <span className="conversation-copy"><span className="conversation-topline"><strong>{conversation.guestName}</strong><small>{conversation.time}</small></span><span className="conversation-property">{conversation.property} · {conversation.dates}</span><span className="conversation-preview">{conversation.preview}</span></span>
-                {conversation.unread > 0 && <span className="unread-badge">{conversation.unread}</span>}
+                {conversation.unread > 0 && <span className="unread-badge" aria-label={`${conversation.unread} message${conversation.unread > 1 ? 's' : ''} reçu${conversation.unread > 1 ? 's' : ''} non lu${conversation.unread > 1 ? 's' : ''}`}>Reçu <span>{conversation.unread}</span></span>}
               </button>
             )) : <p className="messages-empty">Aucune conversation trouvée.</p>}
           </div>

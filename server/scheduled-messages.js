@@ -5,7 +5,7 @@ import { attachmentsSchema, prepareAttachments } from './attachments.js'
 import { enableScheduledMessages, privilegedRoles } from './config.js'
 
 const listingIdsSchema = z.array(z.string().uuid()).min(1).max(200).refine((ids) => new Set(ids).size === ids.length)
-const schema = z.object({ name: z.string().trim().min(1).max(120), body: z.string().trim().min(1).max(4000), event: z.enum(['manual','confirmed','arrival','departure']), hours_before: z.coerce.number().int().min(0).max(720), enabled: z.boolean(), listingIds: listingIdsSchema, attachments: attachmentsSchema })
+const schema = z.object({ name: z.string().trim().min(1).max(120), body: z.string().trim().min(1).max(4000), event: z.enum(['manual','confirmed','arrival','departure']), hours_before: z.coerce.number().int().min(0).max(720), send_time: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/).nullable().default(null), enabled: z.boolean(), listingIds: listingIdsSchema, attachments: attachmentsSchema })
 const escape = (value) => String(value ?? '').replace(/[&<>"']/g, (c) => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;', '"':'&quot;', "'":'&#39;' })[c])
 
 export function registerScheduledMessages(app, auth, admin, route, sanitize) {
@@ -26,10 +26,10 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
     const body = scheduledMessageHtml(data.body, sanitize)
     if (!body.replace(/<[^>]*>/g, '').trim()) return res.status(400).json({ error: 'Message vide.' })
     const { rows } = await pool.query(`WITH valid AS (SELECT id FROM listings WHERE id=ANY($7::uuid[]) AND status<>'archived'),
-      model AS (INSERT INTO scheduled_messages (owner_id,name,body,event,hours_before,enabled) SELECT $1,$2,$3,$4,$5,$6 WHERE (SELECT count(*) FROM valid)=cardinality($7::uuid[]) RETURNING *),
+      model AS (INSERT INTO scheduled_messages (owner_id,name,body,event,hours_before,enabled,send_time) SELECT $1,$2,$3,$4,$5,$6,$9::time WHERE (SELECT count(*) FROM valid)=cardinality($7::uuid[]) RETURNING *),
       links AS (INSERT INTO scheduled_message_listings SELECT model.id,valid.id FROM model CROSS JOIN valid),
       files AS (INSERT INTO scheduled_attachments (template_id,name,mime,size,data) SELECT model.id,a.name,a.mime,a.size,decode(a.base64,'base64') FROM model CROSS JOIN jsonb_to_recordset($8::jsonb) AS a(name text,mime text,size int,base64 text))
-      SELECT * FROM model`, [req.userId,data.name,body,data.event,data.hours_before,data.enabled,data.listingIds,JSON.stringify(files)])
+      SELECT * FROM model`, [req.userId,data.name,body,data.event,data.hours_before,data.enabled,data.listingIds,JSON.stringify(files),data.send_time])
     if (!rows[0]) return res.status(400).json({ error: 'Un logement sélectionné est introuvable ou archivé.' })
     res.status(201).json({ template: rows[0] })
   }))
@@ -46,7 +46,7 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
         if (!model.rowCount) {await client.query('ROLLBACK');return res.status(404).json({error:'Modèle introuvable.'})}
         const valid=await client.query("SELECT id FROM listings WHERE id=ANY($1::uuid[]) AND status<>'archived' FOR SHARE",[data.listingIds])
         if(valid.rowCount!==data.listingIds.length){await client.query('ROLLBACK');return res.status(400).json({error:'Logement invalide.'})}
-        await client.query('UPDATE scheduled_messages SET name=$2,body=$3,event=$4,hours_before=$5,enabled=$6 WHERE id=$1',[req.params.id,data.name,body,data.event,data.hours_before,data.enabled])
+        await client.query('UPDATE scheduled_messages SET name=$2,body=$3,event=$4,hours_before=$5,enabled=$6,send_time=$7::time WHERE id=$1',[req.params.id,data.name,body,data.event,data.hours_before,data.enabled,data.send_time])
         await client.query('DELETE FROM scheduled_message_listings WHERE template_id=$1',[req.params.id])
         await client.query('INSERT INTO scheduled_message_listings SELECT $1,unnest($2::uuid[])',[req.params.id,data.listingIds])
         await client.query('COMMIT');return res.json({updated:true})
@@ -131,11 +131,17 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
         JOIN scheduled_message_listings scope ON scope.template_id=t.id AND scope.listing_id=r.listing_id
         WHERE t.enabled AND t.event<>'manual' AND NOT EXISTS (SELECT 1 FROM scheduled_message_deliveries d WHERE d.template_id=t.id AND d.reservation_id=r.id)
         AND CASE t.event
-          WHEN 'confirmed' THEN r.created_at >= t.created_at AND r.check_in >= CURRENT_DATE
-          WHEN 'arrival' THEN now() >= (r.check_in::timestamp AT TIME ZONE 'America/Martinique') - t.hours_before * interval '1 hour' AND now() < (r.check_in::timestamp AT TIME ZONE 'America/Martinique') + CASE WHEN t.hours_before=0 THEN interval '1 day' ELSE interval '0' END
-          WHEN 'departure' THEN now() >= (r.check_out::timestamp AT TIME ZONE 'America/Martinique') - t.hours_before * interval '1 hour' AND now() < (r.check_out::timestamp AT TIME ZONE 'America/Martinique') + CASE WHEN t.hours_before=0 THEN interval '1 day' ELSE interval '0' END
+          WHEN 'confirmed' THEN r.created_at >= t.created_at AND r.check_in >= (now() AT TIME ZONE 'America/Martinique')::date AND (t.send_time IS NULL OR now() >= (
+            (r.created_at AT TIME ZONE 'America/Martinique')::date
+            + CASE WHEN r.created_at > (((r.created_at AT TIME ZONE 'America/Martinique')::date + t.send_time) AT TIME ZONE 'America/Martinique') THEN 1 ELSE 0 END
+            + t.send_time) AT TIME ZONE 'America/Martinique')
+          WHEN 'arrival' THEN now() >= ((r.check_in + COALESCE(t.send_time, time '00:00')) AT TIME ZONE 'America/Martinique') - t.hours_before * interval '1 hour' AND now() < ((r.check_in + COALESCE(t.send_time, time '00:00')) AT TIME ZONE 'America/Martinique') + CASE WHEN t.hours_before=0 THEN interval '1 day' ELSE interval '0' END
+          WHEN 'departure' THEN now() >= ((r.check_out + COALESCE(t.send_time, time '00:00')) AT TIME ZONE 'America/Martinique') - t.hours_before * interval '1 hour' AND now() < ((r.check_out + COALESCE(t.send_time, time '00:00')) AT TIME ZONE 'America/Martinique') + CASE WHEN t.hours_before=0 THEN interval '1 day' ELSE interval '0' END
           ELSE false END LIMIT 100`)
-      for (const row of rows) await deliver(row.id, row.reservation_id, sanitize)
+      for (const row of rows) {
+        try { await deliver(row.id, row.reservation_id, sanitize) }
+        catch (error) { console.error('Scheduled message delivery failed:', { templateId: row.id, reservationId: row.reservation_id, error: error.message }) }
+      }
     } catch (error) { console.error('Scheduled messages:', error.message) } finally { running = false }
   }
   const timer = setInterval(tick, 60000)

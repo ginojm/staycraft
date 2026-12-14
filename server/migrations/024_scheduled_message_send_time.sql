@@ -1,0 +1,2 @@
+ALTER TABLE scheduled_messages
+  ADD COLUMN send_time TIME WITHOUT TIME ZONE NOT NULL DEFAULT '00:00';

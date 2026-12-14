@@ -1300,7 +1300,7 @@ app.get('/api/conversations', requireAuth, asyncRoute(async (req, res) => {
        (SELECT created_at FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message_at,
        (SELECT count(*)::int FROM messages unread_messages
         WHERE unread_messages.conversation_id = c.id
-          AND (unread_messages.sender_id <> $1 OR unread_messages.is_system)
+          AND unread_messages.sender_id <> $1
           AND unread_messages.created_at > COALESCE(cp.last_read_at, '-infinity'::timestamptz)) AS unread_count
      FROM conversation_participants cp
      JOIN conversations c ON c.id = cp.conversation_id
