@@ -92,7 +92,7 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
       assert.equal((await pool.query('SELECT count(*)::int AS n FROM payment_transactions WHERE reservation_id IN (SELECT id FROM reservations WHERE guest_id=$1)',[guest])).rows[0].n, 1)
     } finally { await stopBackgroundTasksForTests(); await pool.end() }
   } finally {
-    await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+    await admin.query(`DROP DATABASE IF EXISTS "${dbName}"`)
     await admin.end()
   }
 })

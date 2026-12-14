@@ -3,37 +3,12 @@ import { readFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { pool } from './db.js'
+import { expectedMigrationNames, verifyMigrationHistory } from './migration-manifest.js'
 
 const migrationsDirectory = join(dirname(fileURLToPath(import.meta.url)), 'migrations')
 const sleep = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))
 const maxDatabaseAttempts = 12
-const migrationNames = [
-  '001_initial_schema.sql',
-  '002_google_auth.sql',
-  '003_booking_addons.sql',
-  '004_full_booking_addon_catalog.sql',
-  '005_booking_addon_images.sql',
-  '006_confirmation_email.sql',
-  '007_airbnb_listings.sql',
-  '008_airbnb_host_name.sql',
-  '009_checkout_drafts.sql',
-  '010_system_messages.sql',
-  '011_reservation_message_participants.sql',
-  '012_user_profiles.sql',
-  '013_scheduled_messages.sql',
-  '014_scheduled_message_listings.sql',
-  '015_scheduled_attachments.sql',
-  '016_listing_address.sql',
-  '017_listing_wifi.sql',
-  '018_listing_cleaning_fee.sql',
-  '019_payouts.sql',
-  '020_payout_status.sql',
-  '021_user_roles.sql',
-  '022_email_verification.sql',
-  '023_channel_manager.sql',
-  '024_scheduled_message_send_time.sql',
-  '025_scheduled_message_immediate.sql',
-]
+const migrationNames = expectedMigrationNames()
 
 async function waitForDatabase() {
   let lastError
@@ -65,12 +40,11 @@ try {
   const migrationClient = await pool.connect()
   try {
     await migrationClient.query('SELECT pg_advisory_lock(hashtextextended($1, 0))', ['staycraft:migrations'])
-    for (const migrationName of migrationNames) {
-    const { rowCount } = await migrationClient.query('SELECT 1 FROM schema_migrations WHERE name = $1', [migrationName])
-    if (rowCount) {
-      console.log(`Migration ${migrationName} is already applied`)
-      continue
-    }
+    const applied = await migrationClient.query('SELECT name FROM schema_migrations ORDER BY applied_at, name')
+    const appliedCount = verifyMigrationHistory(applied.rows, migrationNames)
+    for (let index = 0; index < migrationNames.length; index += 1) {
+    const migrationName = migrationNames[index]
+    if (index < appliedCount) { console.log(`Migration ${migrationName} is already applied`); continue }
 
     const sql = await readFile(join(migrationsDirectory, migrationName), 'utf8')
     const client = await pool.connect()
@@ -92,7 +66,7 @@ try {
     migrationClient.release()
   }
 } catch (error) {
-  console.error('Database migration failed:', error)
+  console.error('Database migration failed:', { code: error.code ?? 'migration_error', message: error.message })
   process.exitCode = 1
 } finally {
   await pool.end()

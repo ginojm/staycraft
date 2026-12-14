@@ -34,6 +34,15 @@ test('production initialization is isolated, conservative and idempotent', { ski
         process.env.PRODUCTION_DATABASE_NAME = dbName
         await assert.rejects(initializeProduction(db, true), /identity marker/)
         await db.query(`COMMENT ON DATABASE "${dbName}" IS 'staycraft:production-initialization-allowed'`)
+        await db.query("DELETE FROM schema_migrations WHERE name='025_scheduled_message_immediate.sql'")
+        await assert.rejects(initializeProduction(db, true), /Missing applied migration: 025/)
+        await db.query("INSERT INTO schema_migrations (name) VALUES ('025_scheduled_message_immediate.sql')")
+        await db.query("INSERT INTO schema_migrations (name) VALUES ('999_unknown.sql')")
+        await assert.rejects(initializeProduction(db, true), /Unknown applied migration/)
+        await db.query("DELETE FROM schema_migrations WHERE name='999_unknown.sql'")
+        await db.query('ALTER TABLE scheduled_messages DROP COLUMN send_time')
+        await assert.rejects(initializeProduction(db, true), /Production schema incompatible/)
+        await db.query('ALTER TABLE scheduled_messages ADD COLUMN send_time time')
         const beforeBoot = spawnSync(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, encoding: 'utf8', timeout: 20000 })
         assert.equal(beforeBoot.status, 1, JSON.stringify({ error: beforeBoot.error?.message, signal: beforeBoot.signal, stdout: beforeBoot.stdout, stderr: beforeBoot.stderr }))
         assert.match(beforeBoot.stderr, /initialization is required/)
@@ -71,7 +80,7 @@ test('production initialization is isolated, conservative and idempotent', { ski
       }
     } finally { await db.end() }
   } finally {
-    await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+    await admin.query(`DROP DATABASE IF EXISTS "${dbName}"`)
     await admin.query(`DROP ROLE IF EXISTS "${roleName}"`)
     await admin.end()
   }
