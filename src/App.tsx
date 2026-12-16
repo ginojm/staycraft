@@ -62,7 +62,7 @@ type BookingAddon = {
 type BookingRange = { checkIn: string; checkOut: string }
 type Profile = AccountProfile
 type PendingGoogleAction = { stayId?: string; favoriteId?: string; host: boolean }
-type ConversationMessage = { id: string; text: string; author: 'traveler' | 'host'; time: string; read?: boolean; attachments?: Attachment[] }
+type ConversationMessage = { id: string; text: string; author: 'traveler' | 'host' | 'system'; time: string; read?: boolean; attachments?: Attachment[] }
 type ReservationSummary = { id: string; title: string; location: string; image: string; checkIn: string; checkOut: string; guests: number; total: number; status: string }
 type Conversation = {
   id: string
@@ -97,7 +97,7 @@ type ApiConversation = {
   last_message_at: string | null
   unread_count: number
 }
-type ApiMessage = { id: string; sender_id: string; body: string; status: 'sent' | 'read'; created_at: string; attachments?: Attachment[] }
+type ApiMessage = { id: string; sender_id: string; body: string; status: 'sent' | 'read'; is_system: boolean; created_at: string; attachments?: Attachment[] }
 type Category = { label: string; icon: typeof Home }
 type EmbeddedCheckout = { mount: (element: HTMLElement) => void; unmount: () => void }
 type StripeClient = { initEmbeddedCheckout: (options: { fetchClientSecret: () => Promise<string> }) => Promise<EmbeddedCheckout> }
@@ -537,7 +537,7 @@ function App() {
           const nextMessages = messages.map((message) => ({
             id: message.id,
             text: message.body,
-            author: message.sender_id === profile?.id ? 'host' as const : 'traveler' as const,
+            author: message.is_system ? 'system' as const : message.sender_id === profile?.id ? 'host' as const : 'traveler' as const,
             time: formatMessageTime(message.created_at),
             read: message.status === 'read',
             attachments: message.attachments ?? [],
@@ -1153,8 +1153,8 @@ function MessagesPanel({
             <div className="message-day">Aujourd’hui</div>
             {activeConversation.messages.map((message) => {
               const confirmationLabel = 'Afficher la réservation'
-              const isConfirmation = message.text.includes('Réservation confirmée') && message.text.endsWith(confirmationLabel)
-              return <div className={`message-row ${message.author === 'host' ? 'mine' : ''}`} key={message.id}><div tabIndex={message.author === 'host' && !isConfirmation ? 0 : undefined} onContextMenu={(event) => { if (message.author !== 'host' || isConfirmation) return; event.preventDefault(); setContextMenu({ message, conversationId: activeConversation.id, x: Math.max(8, Math.min(event.clientX, window.innerWidth - 180)), y: Math.max(8, Math.min(event.clientY, window.innerHeight - 100)) }) }} className={`message-bubble ${isConfirmation ? 'booking-confirmation-bubble' : ''}`}>
+              const isConfirmation = message.author === 'system' && message.text.includes('Réservation confirmée') && message.text.endsWith(confirmationLabel)
+              return <div className={`message-row ${message.author === 'host' ? 'mine' : message.author === 'system' ? 'system' : ''}`} key={message.id}><div tabIndex={message.author === 'host' ? 0 : undefined} onContextMenu={(event) => { if (message.author !== 'host') return; event.preventDefault(); setContextMenu({ message, conversationId: activeConversation.id, x: Math.max(8, Math.min(event.clientX, window.innerWidth - 180)), y: Math.max(8, Math.min(event.clientY, window.innerHeight - 100)) }) }} className={`message-bubble ${isConfirmation ? 'booking-confirmation-bubble' : ''}`}>
                 {isConfirmation ? <><div className="message-html" dangerouslySetInnerHTML={{ __html: messageHtml(message.text.slice(0, -confirmationLabel.length).trim()) }} /><button className="booking-message-link" type="button" onClick={() => activeConversation.reservation && onShowReservation(activeConversation.reservation)}>{confirmationLabel} <ArrowRight size={12} /></button></> : <div className="message-html" dangerouslySetInnerHTML={{ __html: messageHtml(message.text) }} />}
                 <Attachments files={message.attachments ?? []} token={token} />
                 <small>{message.time}{message.author === 'host' && <span> · ✓✓</span>}</small>

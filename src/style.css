@@ -256,6 +256,9 @@ main { flex: 1; width: 100%; }
 .message-row:not(.mine) .message-bubble { color: #fff; }
 .message-row:not(.mine) .message-bubble small { color: rgba(255,255,255,.85); }
 .message-row:not(.mine) .message-bubble a { color: inherit; }
+.message-row.system { justify-content: center; }
+.message-row.system .message-bubble { max-width: min(90%, 560px); padding: 4px 8px; border: 0; border-radius: 0; background: transparent; color: var(--muted); text-align: center; }
+.message-row.system .message-bubble small { color: var(--muted); text-align: center; }
 .message-bubble a { color: var(--gold); text-decoration: underline; }
 .message-html { white-space: pre-wrap; overflow-wrap: anywhere; }
 .message-html > :first-child { margin-top: 0; }
@@ -268,6 +271,8 @@ main { flex: 1; width: 100%; }
 .booking-confirmation-bubble { display: flex; flex-direction: column; gap: 8px; }
 .booking-message-link { display: inline-flex; align-items: center; gap: 5px; align-self: flex-start; padding: 0; border: 0; background: none; color: var(--gold); font-size: 10px; font-weight: 700; text-decoration: underline; text-underline-offset: 3px; }
 .booking-message-link:hover { color: #fff; }
+.message-row.system .booking-message-link { align-self: center; color: var(--gold); }
+.message-row.system .booking-message-link:hover { color: var(--ink); }
 .reservation-details-modal { display: flex; flex-direction: column; gap: 14px; }
 .reservation-details-copy { padding: 2px 1px 0; }
 .reservation-details-copy h3 { margin: 8px 0 3px; font-size: 16px; }

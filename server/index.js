@@ -225,12 +225,14 @@ export async function completeStripeCheckout(session, dependencies = {}) {
        VALUES ($1, $2), ($1, $3) ON CONFLICT DO NOTHING`,
       [conversationId, reservation.guest_id, reservation.host_id],
     )
-    const confirmationBody = `Réservation confirmée · ${reservation.guests} voyageur${reservation.guests > 1 ? 's' : ''}, ${formatConfirmationDate(reservation.check_in)}–${formatConfirmationDate(reservation.check_out)}. Afficher la réservation`
+    const confirmationBody = `Réservation confirmée · ${reservation.guests} voyageur${reservation.guests > 1 ? 's' : ''}, du ${formatConfirmationDate(reservation.check_in)} au ${formatConfirmationDate(reservation.check_out)}. Afficher la réservation`
     await client.query(
       `INSERT INTO messages (conversation_id, sender_id, body, status, is_system)
        SELECT $1, $2, $3, 'sent', true
        WHERE NOT EXISTS (
-         SELECT 1 FROM messages WHERE conversation_id = $1 AND sender_id = $2 AND body = $3
+         SELECT 1 FROM messages
+         WHERE conversation_id = $1 AND is_system
+           AND body LIKE 'Réservation confirmée · %Afficher la réservation'
        )`,
       [conversationId, reservation.guest_id, confirmationBody],
     )
@@ -1300,6 +1302,7 @@ app.get('/api/conversations', requireAuth, asyncRoute(async (req, res) => {
        (SELECT created_at FROM messages WHERE conversation_id = c.id ORDER BY created_at DESC LIMIT 1) AS last_message_at,
        (SELECT count(*)::int FROM messages unread_messages
         WHERE unread_messages.conversation_id = c.id
+          AND NOT unread_messages.is_system
           AND unread_messages.sender_id <> $1
           AND unread_messages.created_at > COALESCE(cp.last_read_at, '-infinity'::timestamptz)) AS unread_count
      FROM conversation_participants cp
@@ -1326,11 +1329,11 @@ app.get('/api/conversations/:conversationId/messages', requireAuth, validateUuid
   )
   await pool.query(
     `UPDATE messages SET status = 'read'
-     WHERE conversation_id = $1 AND sender_id <> $2 AND status = 'sent'`,
+     WHERE conversation_id = $1 AND sender_id <> $2 AND NOT is_system AND status = 'sent'`,
     [req.params.conversationId, req.userId],
   )
   const { rows } = await pool.query(
-    `SELECT m.id, m.sender_id, u.full_name AS sender_name, m.body, m.status, m.created_at,
+    `SELECT m.id, m.sender_id, u.full_name AS sender_name, m.body, m.status, m.is_system, m.created_at,
       COALESCE((SELECT json_agg(json_build_object('id',a.id,'name',a.name,'mime',a.mime,'size',a.size)) FROM message_attachments ma JOIN scheduled_attachments a ON a.id=ma.attachment_id WHERE ma.message_id=m.id),'[]') AS attachments
      FROM messages m JOIN users u ON u.id = m.sender_id
      WHERE m.conversation_id = $1 ORDER BY m.created_at`,
