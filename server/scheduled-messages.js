@@ -169,7 +169,7 @@ async function deliver(templateId, reservationId, sanitize) {
     const conversation = await client.query(`INSERT INTO conversations (reservation_id,listing_id) VALUES ($1,$2) ON CONFLICT (reservation_id) WHERE reservation_id IS NOT NULL DO UPDATE SET updated_at=now() RETURNING id`, [reservationId,row.listing_id])
     const conversationId = conversation.rows[0].id
     await client.query('INSERT INTO conversation_participants (conversation_id,user_id) SELECT $1, unnest($2::uuid[]) ON CONFLICT DO NOTHING', [conversationId,[row.guest_id,row.host_id,row.owner_id]])
-    const message = await client.query('INSERT INTO messages (conversation_id,sender_id,body,is_system) VALUES ($1,$2,$3,true) RETURNING id', [conversationId,row.owner_id,body])
+    const message = await client.query('INSERT INTO messages (conversation_id,sender_id,body) VALUES ($1,$2,$3) RETURNING id', [conversationId,row.owner_id,body])
     await client.query('INSERT INTO message_attachments (message_id,attachment_id) SELECT $1,id FROM scheduled_attachments WHERE template_id=$2',[message.rows[0].id,templateId])
     await client.query('UPDATE scheduled_message_deliveries SET message_id=$2 WHERE id=$1', [claimed.rows[0].id,message.rows[0].id])
     await client.query('UPDATE conversations SET updated_at=now() WHERE id=$1', [conversationId])
