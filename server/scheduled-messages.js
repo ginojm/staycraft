@@ -74,6 +74,21 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
     if (!rows[0]) return res.status(400).json({ error: 'Un logement sélectionné est introuvable ou archivé.' })
     res.status(201).json({ template: rows[0] })
   }))
+  app.post('/api/admin/scheduled-messages/:id/duplicate', auth, admin, route(async (req, res) => {
+    if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({ error: 'Identifiant invalide.' })
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const source = await client.query('SELECT id,owner_id,name,body,event,hours_before,send_time FROM scheduled_messages WHERE id=$1 FOR SHARE', [req.params.id])
+      if (!source.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Modèle introuvable.' }) }
+      const duplicate = await client.query(`INSERT INTO scheduled_messages (owner_id,name,body,event,hours_before,enabled,send_time)
+        SELECT owner_id, left(name || ' (copie)', 120), body, event, hours_before, false, send_time FROM scheduled_messages WHERE id=$1 RETURNING *`, [req.params.id])
+      await client.query('INSERT INTO scheduled_message_listings (template_id,listing_id) SELECT $1,listing_id FROM scheduled_message_listings WHERE template_id=$2', [duplicate.rows[0].id, req.params.id])
+      await client.query('INSERT INTO scheduled_attachments (template_id,name,mime,size,data) SELECT $1,name,mime,size,data FROM scheduled_attachments WHERE template_id=$2', [duplicate.rows[0].id, req.params.id])
+      await client.query('COMMIT')
+      res.status(201).json({ template: duplicate.rows[0] })
+    } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+  }))
   app.patch('/api/admin/scheduled-messages/:id', auth, admin, route(async (req, res) => {
     if (req.body.name !== undefined || req.body.body !== undefined || req.body.event !== undefined) {
       const parsed=schema.omit({attachments:true}).extend({body:z.string().trim().min(1).max(5000)}).safeParse(req.body)

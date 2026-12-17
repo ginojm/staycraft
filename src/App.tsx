@@ -25,7 +25,7 @@ import {
 } from 'lucide-react'
 import { apiRequest } from './api'
 import DOMPurify from 'dompurify'
-import ListingWizard from './ListingWizard'
+import HostListingFlow from './HostListingFlow'
 import ManageListings from './ManageListings'
 import Calendars from './Calendars'
 import Settings from './Settings'
@@ -790,42 +790,6 @@ function App() {
     }
   }
 
-  const publishStay = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const title = String(form.get('title') ?? '').trim()
-    const location = String(form.get('location') ?? '').trim()
-    const price = Number(form.get('price'))
-    const cleaningFee = Number(form.get('cleaningFee'))
-    const image = String(form.get('image') ?? '').trim()
-    const description = String(form.get('description') ?? '').trim()
-    const categoryValue = String(form.get('category') ?? 'Nature')
-    if (!title || !location || !Number.isFinite(price) || price < 1 || !image || !description) return
-    try {
-      const { listing } = await apiRequest<{ listing: Stay }>('/listings', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          title,
-          location,
-          price,
-          cleaningFee,
-          category: categoryValue,
-          image,
-          description,
-          amenities: [],
-        }),
-      })
-      setStays((current) => [listing, ...current])
-      setHostOpen(false)
-      setCategory('Tout')
-      setFavoritesOnly(false)
-      setView('stays')
-      setToast('Votre annonce est en ligne')
-    } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Impossible de publier cette annonce.')
-    }
-  }
-
   const resetFilters = () => {
     setCategory('Tout')
     setDestination('')
@@ -837,7 +801,7 @@ function App() {
   }
 
   if (verificationOpen) return <EmailVerification token={verificationToken} sessionToken={token} profile={profile} onVerified={(nextProfile) => { if (nextProfile) setProfile(nextProfile); setVerificationToken(undefined) }} onClose={() => { setVerificationOpen(false); setVerificationToken(undefined) }} />
-  if (hostOpen) return <ListingWizard onClose={() => setHostOpen(false)} onPublish={publishStay} toast={toast} />
+  if (hostOpen) return <HostListingFlow token={token} profileName={profile?.name} onClose={() => setHostOpen(false)} onPublished={(listing) => { setStays((current) => [listing, ...current]); setHostOpen(false); setCategory('Tout'); setFavoritesOnly(false); setView('stays'); setToast('Votre annonce est en ligne') }} toast={toast} />
   if (accountSettingsOpen && profile) return <AccountSettings token={token} profile={profile} onClose={() => setAccountSettingsOpen(false)} onSaved={(nextProfile) => { setProfile(nextProfile); localStorage.setItem('foyaltoloman:profile', JSON.stringify(nextProfile)) }} />
   if (settingsOpen) return <Settings token={token} onClose={() => setSettingsOpen(false)} onManageListings={() => { setSettingsOpen(false); setManageListingsOpen(true) }} />
   if (manageListingsOpen) return <ManageListings token={token} onClose={() => { setManageListingsOpen(false); void apiRequest<{ listings: Stay[] }>('/listings').then(({ listings }) => setStays(listings)).catch(() => setToast('Impossible d’actualiser les logements.')) }} onCreate={() => { setManageListingsOpen(false); openHost() }} />

@@ -20,6 +20,7 @@ import { availability, blockedPeriods, lockListing } from './calendar-availabili
 import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
 import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
 import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed, calendarSync } from './config.js'
+import { copyableListingFields, copyListingData, slugifyListingTitle } from './host-listing.js'
 
 const app = express()
 export { app }
@@ -841,6 +842,92 @@ const createListingSchema = z.object({
   image: z.string().trim().url().max(2048),
   amenities: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
 })
+
+const draftPayloadSchema = createListingSchema.partial()
+const draftPatchSchema = z.object({
+  payload: draftPayloadSchema.optional(),
+  step: z.coerce.number().int().min(0).max(10).optional(),
+})
+const duplicateCopySchema = z.array(z.enum(copyableListingFields)).max(20).default([])
+
+async function hostCanManageListings(userId) {
+  const { rows } = await pool.query('SELECT role = ANY($2::text[]) AND is_active AND email_verified_at IS NOT NULL AS privileged FROM users WHERE id=$1', [userId, [...privilegedRoles]])
+  return Boolean(rows[0]?.privileged)
+}
+
+app.get('/api/host/listings', requireAuth, asyncRoute(async (req, res) => {
+  const privileged = await hostCanManageListings(req.userId)
+  const { rows } = await pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id=$2::uuid) GROUP BY l.id,u.full_name,u.avatar_url ORDER BY l.updated_at DESC`, [privileged, req.userId])
+  res.json({ listings: rows.map(listingFromRow) })
+}))
+
+app.get('/api/host/drafts', requireAuth, asyncRoute(async (req, res) => {
+  const { rows } = await pool.query(`SELECT d.id,d.source_listing_id,d.step,d.payload,d.created_at,d.updated_at,
+    s.title AS source_title,s.cover_image_url AS source_image
+    FROM host_listing_drafts d LEFT JOIN listings s ON s.id=d.source_listing_id
+    WHERE d.owner_id=$1 ORDER BY d.updated_at DESC`, [req.userId])
+  res.json({ drafts: rows })
+}))
+
+app.post('/api/host/drafts', requireAuth, validate(z.object({ sourceListingId: z.string().uuid().nullable().optional(), copy: duplicateCopySchema, payload: createListingSchema.partial().default({}) })), asyncRoute(async (req, res) => {
+  const { sourceListingId = null, copy, payload } = req.body
+  let initial = { ...payload }
+  if (sourceListingId) {
+    const privileged = await hostCanManageListings(req.userId)
+    const source = await pool.query(`SELECT l.*,COALESCE(array_agg(DISTINCT a.amenity) FILTER (WHERE a.amenity IS NOT NULL),'{}') AS amenities
+      FROM listings l LEFT JOIN listing_amenities a ON a.listing_id=l.id
+      WHERE l.id=$1 AND l.status <> 'archived' AND ($2::boolean OR l.host_id=$3::uuid)
+      GROUP BY l.id`, [sourceListingId, privileged, req.userId])
+    if (!source.rows[0]) return res.status(404).json({ error: 'Annonce source introuvable ou non autorisée.' })
+    const sourceRow = source.rows[0]
+    initial = copyListingData(sourceRow, copy, initial)
+  }
+  const { rows } = await pool.query('INSERT INTO host_listing_drafts (owner_id,source_listing_id,payload) VALUES ($1,$2,$3::jsonb) RETURNING id,source_listing_id,step,payload,created_at,updated_at', [req.userId, sourceListingId, JSON.stringify(initial)])
+  res.status(201).json({ draft: rows[0] })
+}))
+
+app.patch('/api/host/drafts/:draftId', requireAuth, validateUuidParam('draftId'), validate(draftPatchSchema), asyncRoute(async (req, res) => {
+  const { payload = {}, step } = req.body
+  const draft = await pool.query('SELECT payload FROM host_listing_drafts WHERE id=$1 AND owner_id=$2 FOR UPDATE', [req.params.draftId, req.userId])
+  if (!draft.rows[0]) return res.status(404).json({ error: 'Brouillon introuvable.' })
+  const merged = { ...draft.rows[0].payload, ...payload }
+  const result = await pool.query('UPDATE host_listing_drafts SET payload=$3::jsonb,step=COALESCE($4,step),updated_at=now() WHERE id=$1 AND owner_id=$2 RETURNING id,source_listing_id,step,payload,created_at,updated_at', [req.params.draftId, req.userId, JSON.stringify(merged), step ?? null])
+  res.json({ draft: result.rows[0] })
+}))
+
+app.delete('/api/host/drafts/:draftId', requireAuth, validateUuidParam('draftId'), asyncRoute(async (req, res) => {
+  const result = await pool.query('DELETE FROM host_listing_drafts WHERE id=$1 AND owner_id=$2 RETURNING id', [req.params.draftId, req.userId])
+  if (!result.rowCount) return res.status(404).json({ error: 'Brouillon introuvable.' })
+  res.status(204).end()
+}))
+
+app.post('/api/host/drafts/:draftId/publish', requireAuth, validateUuidParam('draftId'), asyncRoute(async (req, res) => {
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const draft = await client.query('SELECT * FROM host_listing_drafts WHERE id=$1 AND owner_id=$2 FOR UPDATE', [req.params.draftId, req.userId])
+    if (!draft.rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Brouillon introuvable.' }) }
+    const parsed = createListingSchema.safeParse(draft.rows[0].payload)
+    if (!parsed.success) { await client.query('ROLLBACK'); return res.status(400).json({ error: 'Complétez toutes les informations obligatoires avant publication.', details: parsed.error.issues.map((issue) => issue.path.join('.')) }) }
+    const data = parsed.data
+    const [city, ...locationParts] = data.location.split(',').map((part) => part.trim())
+    const region = locationParts.length > 1 ? locationParts.slice(0, -1).join(', ') : city
+    const country = locationParts.at(-1) || 'France'
+    const baseSlug = slugifyListingTitle(data.title)
+    let slug = baseSlug
+    for (let suffix = 2; ; suffix += 1) {
+      if (!(await client.query('SELECT 1 FROM listings WHERE slug=$1', [slug])).rowCount) break
+      slug = `${baseSlug}-${suffix}`
+    }
+    const inserted = await client.query(`INSERT INTO listings (host_id,slug,title,description,city,region,country,category,price_per_night,cover_image_url,address,wifi_network,wifi_password,cleaning_fee,status)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'published') RETURNING id`, [req.userId, slug, data.title, data.description, city, region, country, data.category, data.price, data.image, data.address ?? '', data.wifiNetwork ?? '', data.wifiPassword ?? '', data.cleaningFee ?? 35])
+    if (data.amenities.length) await client.query('INSERT INTO listing_amenities (listing_id,amenity) SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING', [inserted.rows[0].id, data.amenities])
+    await client.query('DELETE FROM host_listing_drafts WHERE id=$1', [req.params.draftId])
+    await client.query('COMMIT')
+    const listing = await pool.query(`${listingSelect} WHERE l.id=$1 GROUP BY l.id,u.full_name,u.avatar_url`, [inserted.rows[0].id])
+    res.status(201).json({ listing: listingFromRow(listing.rows[0]) })
+  } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+}))
 
 app.post('/api/listings', requireAuth, validate(createListingSchema), asyncRoute(async (req, res) => {
   const { title, description, location, price, category, image, amenities } = req.body

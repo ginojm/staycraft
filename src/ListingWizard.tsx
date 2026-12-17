@@ -9,11 +9,13 @@ const steps = [
   { title: 'Le récapitulatif', description: 'Vérifiez votre annonce avant de la publier.', icon: FileText },
 ]
 
-export default function ListingWizard({ onClose, onPublish, toast }: { onClose: () => void; onPublish: (event: FormEvent<HTMLFormElement>) => Promise<void>; toast: string }) {
+export type ListingDraftValues = { title: string; category: string; city: string; country: string; image: string; description: string; price: string; cleaningFee: string; location?: string; address?: string; wifiNetwork?: string; wifiPassword?: string; amenities?: string[] }
+
+export default function ListingWizard({ onClose, onPublish, toast, initialDraft, onStepSave, onSaveAndExit }: { onClose: () => void; onPublish: (event: FormEvent<HTMLFormElement>) => Promise<void>; toast: string; initialDraft?: Partial<ListingDraftValues>; onStepSave?: (draft: ListingDraftValues, step: number) => Promise<void>; onSaveAndExit?: (draft: ListingDraftValues, step: number) => Promise<void> }) {
   const [step, setStep] = useState(0)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState('')
-  const [draft, setDraft] = useState({ title: '', category: 'Villa', city: '', country: 'France', image: '', description: '', price: '', cleaningFee: '35' })
+  const [draft, setDraft] = useState<ListingDraftValues>({ title: initialDraft?.title ?? '', category: initialDraft?.category ?? 'Villa', city: initialDraft?.city ?? initialDraft?.location?.split(',')[0]?.trim() ?? '', country: initialDraft?.country ?? initialDraft?.location?.split(',').at(-1)?.trim() ?? 'France', image: initialDraft?.image ?? '', description: initialDraft?.description ?? '', price: initialDraft?.price === undefined ? '' : String(initialDraft.price), cleaningFee: initialDraft?.cleaningFee === undefined ? '35' : String(initialDraft.cleaningFee), address: initialDraft?.address ?? '', wifiNetwork: initialDraft?.wifiNetwork ?? '', wifiPassword: initialDraft?.wifiPassword ?? '', amenities: initialDraft?.amenities ?? [] })
   const update = (field: keyof typeof draft, value: string) => setDraft((current) => ({ ...current, [field]: value }))
   const validate = () => {
     if (step === 0 && draft.title.trim().length < 3) return 'Donnez un titre d’au moins 3 caractères à votre logement.'
@@ -32,14 +34,23 @@ export default function ListingWizard({ onClose, onPublish, toast }: { onClose: 
     const validation = validate()
     setError(validation)
     if (validation) return
-    if (step < steps.length - 1) { setStep(step + 1); window.scrollTo(0, 0); return }
+    if (step < steps.length - 1) {
+      setBusy(true)
+      try { await onStepSave?.(draft, step + 1); setStep(step + 1); window.scrollTo(0, 0) } catch (saveError) { setError(saveError instanceof Error ? saveError.message : 'La sauvegarde a échoué.') } finally { setBusy(false) }
+      return
+    }
     setBusy(true)
     try { await onPublish(event) } finally { setBusy(false) }
   }
   const current = steps[step]
   const Icon = current.icon
+  const saveAndExit = async () => {
+    if (!onSaveAndExit) return onClose()
+    setBusy(true); setError('')
+    try { await onSaveAndExit(draft, step); onClose() } catch (saveError) { setError(saveError instanceof Error ? saveError.message : 'La sauvegarde a échoué.') } finally { setBusy(false) }
+  }
   return <div className="listing-wizard">
-    <header className="listing-wizard-header"><span className="listing-wizard-brand"><Home size={25} /> Foyaltoloman</span><button type="button" className="wizard-exit" disabled={busy} onClick={onClose}>Quitter <X size={16} /></button></header>
+    <header className="listing-wizard-header"><span className="listing-wizard-brand"><Home size={25} /> Foyaltoloman</span><div className="wizard-header-actions">{onSaveAndExit && <button type="button" className="text-button" disabled={busy} onClick={() => void saveAndExit()}>Enregistrer et quitter</button>}<button type="button" className="wizard-exit" disabled={busy} onClick={() => void saveAndExit()}>Quitter <X size={16} /></button></div></header>
     <form onSubmit={submit} noValidate>
       <input type="hidden" name="cleaningFee" value={draft.cleaningFee} />
       <input type="hidden" name="title" value={draft.title.trim()} /><input type="hidden" name="category" value={draft.category} /><input type="hidden" name="location" value={`${draft.city.trim()}, ${draft.country.trim()}`} /><input type="hidden" name="image" value={draft.image.trim()} /><input type="hidden" name="description" value={draft.description.trim()} /><input type="hidden" name="price" value={draft.price} />
