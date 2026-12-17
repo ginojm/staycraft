@@ -40,7 +40,7 @@ test('production initialization is isolated, conservative and idempotent', { ski
         await assert.rejects(initializeProduction(db, true), { message: `Missing applied migration: ${lastMigration}` })
         await db.query('INSERT INTO schema_migrations (name) VALUES ($1)', [lastMigration])
         await db.query("INSERT INTO schema_migrations (name) VALUES ('999_unknown.sql')")
-        await assert.rejects(initializeProduction(db, true), /Unknown applied migration/)
+        await assert.rejects(initializeProduction(db, true), { message: 'Unknown applied migration: 999_unknown.sql' })
         await db.query("DELETE FROM schema_migrations WHERE name='999_unknown.sql'")
         await db.query('ALTER TABLE scheduled_messages DROP COLUMN send_time')
         await assert.rejects(initializeProduction(db, true), /Production schema incompatible/)
