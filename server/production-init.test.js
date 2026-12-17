@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import pg from 'pg'
+import { expectedMigrationNames } from './migration-manifest.js'
 
 test('production initialization is isolated, conservative and idempotent', { skip: !process.env.TEST_DATABASE_URL }, async () => {
   const admin = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL })
@@ -24,6 +25,7 @@ test('production initialization is isolated, conservative and idempotent', { ski
     await db.connect()
     try {
       const { initializeProduction } = await import('./production-init.js')
+      const lastMigration = expectedMigrationNames().at(-1)
       const previous = process.env.APP_ENV
       const previousDbName = process.env.PRODUCTION_DATABASE_NAME
       try {
@@ -34,11 +36,11 @@ test('production initialization is isolated, conservative and idempotent', { ski
         process.env.PRODUCTION_DATABASE_NAME = dbName
         await assert.rejects(initializeProduction(db, true), /identity marker/)
         await db.query(`COMMENT ON DATABASE "${dbName}" IS 'staycraft:production-initialization-allowed'`)
-        await db.query("DELETE FROM schema_migrations WHERE name='025_scheduled_message_immediate.sql'")
-        await assert.rejects(initializeProduction(db, true), /Missing applied migration: 025/)
-        await db.query("INSERT INTO schema_migrations (name) VALUES ('025_scheduled_message_immediate.sql')")
+        await db.query('DELETE FROM schema_migrations WHERE name=$1', [lastMigration])
+        await assert.rejects(initializeProduction(db, true), { message: `Missing applied migration: ${lastMigration}` })
+        await db.query('INSERT INTO schema_migrations (name) VALUES ($1)', [lastMigration])
         await db.query("INSERT INTO schema_migrations (name) VALUES ('999_unknown.sql')")
-        await assert.rejects(initializeProduction(db, true), /Unknown applied migration/)
+        await assert.rejects(initializeProduction(db, true), { message: 'Unknown applied migration: 999_unknown.sql' })
         await db.query("DELETE FROM schema_migrations WHERE name='999_unknown.sql'")
         await db.query('ALTER TABLE scheduled_messages DROP COLUMN send_time')
         await assert.rejects(initializeProduction(db, true), /Production schema incompatible/)
