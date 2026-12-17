@@ -45,7 +45,7 @@ export async function initializeProduction(client, apply = false) {
       listings.rows.some((row, i) => row.id !== listingIds[i] || row.host_id !== userIds[i] || row.status !== (i < 3 ? 'published' : 'archived'))) {
       throw new Error('Unexpected users or listings: refusing production cleanup')
     }
-    const tables = await client.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT IN ('schema_migrations','production_initialization','users','listings','listing_amenities','booking_addons')")
+    const tables = await client.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT IN ('schema_migrations','production_initialization','scheduled_message_runs','scheduled_message_worker_state','users','listings','listing_amenities','booking_addons')")
     for (const { tablename } of tables.rows) {
       const { rows } = await client.query(`SELECT count(*)::int AS count FROM "${tablename.replaceAll('"', '""')}"`)
       if (rows[0].count !== 0) throw new Error(`Unexpected business data in ${tablename}: refusing production cleanup`)

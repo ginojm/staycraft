@@ -8,6 +8,8 @@ type Template = { id: string; name: string; body: string; event: string; hours_b
 type Listing = { id: string; title: string; image: string }
 type Booking = { id: string; listing_id: string; title: string; full_name: string; check_in: string }
 type Capabilities = { canConfigure: boolean; canPreview: boolean; canExecute: boolean }
+type WorkerState = { enabled: boolean; last_started_at: string | null; last_completed_at: string | null; next_run_at: string | null; last_status: string | null; last_eligible_count: number; last_sent_count: number; last_failed_count: number; eligibility_reasons: Record<string, number>; last_error_code: string | null }
+type WorkerRun = { id: string; trigger: string; started_at: string; finished_at: string | null; status: string; eligible_count: number; sent_count: number; failed_count: number; error_code: string | null }
 const events: Record<string,string> = { manual: 'Manuel uniquement', confirmed: 'Réservation confirmée', arrival: 'Avant l’arrivée', departure: 'Avant le départ' }
 
 function ListingSelection({ listings, selected = [] }: { listings: Listing[]; selected?: string[] }) {
@@ -20,6 +22,8 @@ export default function ScheduledMessages({ token }: { token: string }) {
   const [bookings, setBookings] = useState<Booking[]>([])
   const [listings, setListings] = useState<Listing[]>([])
   const [capabilities, setCapabilities] = useState<Capabilities>({ canConfigure: true, canPreview: true, canExecute: true })
+  const [worker, setWorker] = useState<WorkerState | null>(null)
+  const [runs, setRuns] = useState<WorkerRun[]>([])
   const [busy, setBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -30,8 +34,8 @@ export default function ScheduledMessages({ token }: { token: string }) {
   const editorRef = useRef<HTMLFormElement>(null)
   const [reservationId, setReservationId] = useState('')
   const load = async () => {
-    const data = await apiRequest<{ templates: Template[]; bookings: Booking[]; listings: Listing[]; capabilities: Capabilities }>('/admin/scheduled-messages', token)
-    setTemplates(data.templates); setBookings(data.bookings); setListings(data.listings); setCapabilities(data.capabilities)
+    const data = await apiRequest<{ templates: Template[]; bookings: Booking[]; listings: Listing[]; capabilities: Capabilities; worker: WorkerState; runs: WorkerRun[] }>('/admin/scheduled-messages', token)
+    setTemplates(data.templates); setBookings(data.bookings); setListings(data.listings); setCapabilities(data.capabilities); setWorker(data.worker); setRuns(data.runs)
   }
   useEffect(() => { void load().catch((e: Error) => setError(e.message)).finally(() => setLoading(false)) }, [token])
   useEffect(() => { if (!capabilities.canExecute) setNotice('Envois désactivés dans cet environnement (ENABLE_SCHEDULED_MESSAGES=false).') }, [capabilities.canExecute])
@@ -52,6 +56,7 @@ export default function ScheduledMessages({ token }: { token: string }) {
     }, editing ? 'Modèle modifié. Les messages déjà envoyés sont conservés.' : 'Modèle créé.')
   }
   return <section className="settings-section"><div className="settings-section-heading"><div><h2>Messages programmés</h2><p>Personnalisez vos échanges et automatisez les étapes du séjour.</p></div></div>
+    <div className="scheduled-supervision"><h3>Supervision du worker</h3><div className="settings-status-grid"><span>État<strong>{worker?.enabled ? worker.last_status ?? 'En attente' : 'Désactivé'}</strong></span><span>Dernière exécution<strong>{worker?.last_completed_at ? new Date(worker.last_completed_at).toLocaleString('fr-FR') : 'Aucune'}</strong></span><span>Prochaine exécution<strong>{worker?.next_run_at ? new Date(worker.next_run_at).toLocaleString('fr-FR') : 'Non planifiée'}</strong></span><span>Éligibles<strong>{worker?.last_eligible_count ?? 0}</strong></span><span>Envoyés<strong>{worker?.last_sent_count ?? 0}</strong></span><span>Échecs<strong>{worker?.last_failed_count ?? 0}</strong></span></div><p>{worker && Object.entries(worker.eligibility_reasons).map(([reason, count]) => `${reason}: ${count}`).join(' · ') || 'Aucun motif enregistré.'}</p>{capabilities.canExecute && <button className="settings-status-button" disabled={busy} onClick={() => void action(async () => { await apiRequest('/admin/scheduled-messages/worker/rerun', token, { method: 'POST' }) }, 'Relance exécutée.')}>Relancer les messages éligibles</button>}<details><summary>Historique des exécutions</summary><ul>{runs.map((run) => <li key={run.id}>{new Date(run.started_at).toLocaleString('fr-FR')} · {run.trigger} · {run.status} · {run.sent_count}/{run.eligible_count} envoyé(s){run.failed_count ? ` · ${run.failed_count} échec(s)` : ''}</li>)}</ul></details></div>
     {!capabilities.canExecute && <p role="status" className="manage-notice">Envois désactivés dans cet environnement (ENABLE_SCHEDULED_MESSAGES=false). Les modèles restent configurables et prévisualisables.</p>}{error && <p className="wizard-error" role="alert">{error}</p>}{notice && <p role="status" className="manage-notice">{notice}</p>}
     <form ref={editorRef} key={editing?.id ?? 'new'} className="dialog-form" onSubmit={create}><fieldset disabled={busy || loading} className="scheduled-fields"><legend>{editing ? 'Modifier le modèle' : 'Créer un modèle'}</legend>
       <label>Nom du modèle<input name="name" defaultValue={editing?.name ?? ''} required maxLength={120} placeholder="Bienvenue et instructions d’arrivée" /></label>

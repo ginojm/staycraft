@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { OAuth2Client } from 'google-auth-library'
 import Stripe from 'stripe'
 import { pool } from './db.js'
-import { registerScheduledMessages } from './scheduled-messages.js'
+import { registerScheduledMessages, runScheduledMessagesOnce } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
 import { registerCalendarRoutes } from './calendar-routes.js'
 import { startCalendarWorker } from './calendar-sync.js'
@@ -314,6 +314,11 @@ export async function completeStripeCheckout(session, dependencies = {}) {
       await emailClient.query('COMMIT')
     } catch (error) { await emailClient.query('ROLLBACK'); throw error }
     finally { emailClient.release() }
+  }
+  try {
+    await (dependencies.runScheduledMessages || runScheduledMessagesOnce)({ trigger: 'confirmation', reservationId, sanitize: sanitizeMessageHtml })
+  } catch (error) {
+    console.error('[ScheduledMessages] confirmation trigger failed', { code: error.code ?? 'confirmation_worker_error' })
   }
 }
 
