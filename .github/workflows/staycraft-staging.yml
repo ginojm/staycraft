@@ -144,7 +144,7 @@ jobs:
       VPS_PORT: ${{ vars.VPS_PORT }}
       VPS_USER: ${{ vars.VPS_USER }}
       VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
-      DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
+      DEPLOY_SUSPENDED: ${{ vars.DEPLOY_SUSPENDED }}
       IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
 
     steps:
@@ -214,9 +214,9 @@ jobs:
         run: |
           set -euo pipefail
 
-          if [[ "$DEPLOY_ENABLED" != "true" ]]; then
-            echo "Image publiee. Deploiement volontairement desactive."
-            exit 0
+          if [[ "${DEPLOY_SUSPENDED:-false}" == "true" ]]; then
+            echo "::error::Deploiement Staging suspendu par le coupe-circuit d'urgence"
+            exit 1
           fi
 
           [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]

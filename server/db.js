@@ -14,5 +14,5 @@ export const pool = new Pool({
 })
 
 pool.on('error', (error) => {
-  console.error('Unexpected PostgreSQL pool error:', error)
+  console.error('Unexpected PostgreSQL pool error:', { code: error.code ?? 'unknown', message: error.message })
 })

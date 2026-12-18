@@ -25,7 +25,7 @@ import {
 } from 'lucide-react'
 import { apiRequest } from './api'
 import DOMPurify from 'dompurify'
-import ListingWizard from './ListingWizard'
+import HostListingFlow from './HostListingFlow'
 import ManageListings from './ManageListings'
 import Calendars from './Calendars'
 import Settings from './Settings'
@@ -62,7 +62,7 @@ type BookingAddon = {
 type BookingRange = { checkIn: string; checkOut: string }
 type Profile = AccountProfile
 type PendingGoogleAction = { stayId?: string; favoriteId?: string; host: boolean }
-type ConversationMessage = { id: string; text: string; author: 'traveler' | 'host'; time: string; read?: boolean; attachments?: Attachment[] }
+type ConversationMessage = { id: string; text: string; author: 'traveler' | 'host' | 'system'; time: string; read?: boolean; attachments?: Attachment[] }
 type ReservationSummary = { id: string; title: string; location: string; image: string; checkIn: string; checkOut: string; guests: number; total: number; status: string }
 type Conversation = {
   id: string
@@ -97,7 +97,7 @@ type ApiConversation = {
   last_message_at: string | null
   unread_count: number
 }
-type ApiMessage = { id: string; sender_id: string; body: string; status: 'sent' | 'read'; created_at: string; attachments?: Attachment[] }
+type ApiMessage = { id: string; sender_id: string; body: string; status: 'sent' | 'read'; is_system: boolean; created_at: string; attachments?: Attachment[] }
 type Category = { label: string; icon: typeof Home }
 type EmbeddedCheckout = { mount: (element: HTMLElement) => void; unmount: () => void }
 type StripeClient = { initEmbeddedCheckout: (options: { fetchClientSecret: () => Promise<string> }) => Promise<EmbeddedCheckout> }
@@ -307,6 +307,7 @@ function App() {
   const [accountOpen, setAccountOpen] = useState(false)
   const [view, setView] = useState<'stays' | 'trips' | 'messages' | 'calendars'>('stays')
   const [conversations, setConversations] = useState<Conversation[]>([])
+  const unreadConversationCount = conversations.filter((conversation) => conversation.unread > 0).length
   const [activeConversationId, setActiveConversationId] = useState('')
   const [inboxRevision, setInboxRevision] = useState(0)
   const lastUnreadTotal = useRef<number | null>(null)
@@ -536,7 +537,7 @@ function App() {
           const nextMessages = messages.map((message) => ({
             id: message.id,
             text: message.body,
-            author: message.sender_id === profile?.id ? 'host' as const : 'traveler' as const,
+            author: message.is_system ? 'system' as const : message.sender_id === profile?.id ? 'host' as const : 'traveler' as const,
             time: formatMessageTime(message.created_at),
             read: message.status === 'read',
             attachments: message.attachments ?? [],
@@ -789,42 +790,6 @@ function App() {
     }
   }
 
-  const publishStay = async (event: FormEvent<HTMLFormElement>) => {
-    event.preventDefault()
-    const form = new FormData(event.currentTarget)
-    const title = String(form.get('title') ?? '').trim()
-    const location = String(form.get('location') ?? '').trim()
-    const price = Number(form.get('price'))
-    const cleaningFee = Number(form.get('cleaningFee'))
-    const image = String(form.get('image') ?? '').trim()
-    const description = String(form.get('description') ?? '').trim()
-    const categoryValue = String(form.get('category') ?? 'Nature')
-    if (!title || !location || !Number.isFinite(price) || price < 1 || !image || !description) return
-    try {
-      const { listing } = await apiRequest<{ listing: Stay }>('/listings', token, {
-        method: 'POST',
-        body: JSON.stringify({
-          title,
-          location,
-          price,
-          cleaningFee,
-          category: categoryValue,
-          image,
-          description,
-          amenities: [],
-        }),
-      })
-      setStays((current) => [listing, ...current])
-      setHostOpen(false)
-      setCategory('Tout')
-      setFavoritesOnly(false)
-      setView('stays')
-      setToast('Votre annonce est en ligne')
-    } catch (error) {
-      setToast(error instanceof Error ? error.message : 'Impossible de publier cette annonce.')
-    }
-  }
-
   const resetFilters = () => {
     setCategory('Tout')
     setDestination('')
@@ -836,7 +801,7 @@ function App() {
   }
 
   if (verificationOpen) return <EmailVerification token={verificationToken} sessionToken={token} profile={profile} onVerified={(nextProfile) => { if (nextProfile) setProfile(nextProfile); setVerificationToken(undefined) }} onClose={() => { setVerificationOpen(false); setVerificationToken(undefined) }} />
-  if (hostOpen) return <ListingWizard onClose={() => setHostOpen(false)} onPublish={publishStay} toast={toast} />
+  if (hostOpen) return <HostListingFlow token={token} profileName={profile?.name} onClose={() => setHostOpen(false)} onPublished={(listing) => { setStays((current) => [listing, ...current]); setHostOpen(false); setCategory('Tout'); setFavoritesOnly(false); setView('stays'); setToast('Votre annonce est en ligne') }} toast={toast} />
   if (accountSettingsOpen && profile) return <AccountSettings token={token} profile={profile} onClose={() => setAccountSettingsOpen(false)} onSaved={(nextProfile) => { setProfile(nextProfile); localStorage.setItem('foyaltoloman:profile', JSON.stringify(nextProfile)) }} />
   if (settingsOpen) return <Settings token={token} onClose={() => setSettingsOpen(false)} onManageListings={() => { setSettingsOpen(false); setManageListingsOpen(true) }} />
   if (manageListingsOpen) return <ManageListings token={token} onClose={() => { setManageListingsOpen(false); void apiRequest<{ listings: Stay[] }>('/listings').then(({ listings }) => setStays(listings)).catch(() => setToast('Impossible d’actualiser les logements.')) }} onCreate={() => { setManageListingsOpen(false); openHost() }} />
@@ -853,7 +818,7 @@ function App() {
           <button className={`nav-link ${view === 'stays' && !favoritesOnly ? 'active' : ''}`} onClick={resetFilters}>Séjours</button>
           <button className={`nav-link ${favoritesOnly ? 'active' : ''}`} onClick={openFavorites}>Mes favoris <span className="nav-count">{favorites.length}</span></button>
            {canUseCalendars && <button className={`nav-link ${view === 'calendars' ? 'active' : ''}`} onClick={() => { setView('calendars'); setAccountOpen(false) }}>Calendriers</button>}
-          <button className={`nav-link ${view === 'messages' ? 'active' : ''}`} onClick={openMessages}>Messages <span className="nav-count message-count">{conversations.reduce((total, conversation) => total + conversation.unread, 0)}</span></button>
+          <button className={`nav-link ${view === 'messages' ? 'active' : ''}`} onClick={openMessages}>Messages <span className="nav-count message-count">{unreadConversationCount}</span>{unreadConversationCount > 0 && <span className="message-received-status">Reçu</span>}</button>
         </nav>
 
         <div className="header-actions">
@@ -872,7 +837,7 @@ function App() {
                 <button onClick={openTrips}>Mes voyages <span>{bookings.length}</span></button>
                  {canUseCalendars && <button onClick={() => { setAccountOpen(false); setView('calendars') }}>Calendriers</button>}
                 <button onClick={openFavorites}>Mes favoris <span>{favorites.length}</span></button>
-                <button onClick={openMessages}>Messages <span>{conversations.reduce((total, conversation) => total + conversation.unread, 0)}</span></button>
+                <button onClick={openMessages}>Messages <span>{unreadConversationCount > 0 ? `Reçu · ${unreadConversationCount}` : '0'}</span></button>
                 <div className="menu-divider" />
                 <button onClick={() => { setAccountOpen(false); openHost() }}>Devenir hôte</button>
                 {isSuperhost && <button onClick={() => { setAccountOpen(false); openHost() }}>Créer une annonce</button>}
@@ -1140,7 +1105,7 @@ function MessagesPanel({
               <button className={`conversation-item ${activeConversationId === conversation.id ? 'active' : ''}`} key={conversation.id} onClick={() => onSelectConversation(conversation.id)}>
                 <span className="conversation-avatar-wrap"><span className="conversation-avatar" style={{ background: conversation.avatar }}>{conversation.avatarUrl ? <img src={conversation.avatarUrl} alt="" /> : conversation.guestInitials}</span><img className="conversation-property-thumb" src={photoUrl(conversation.propertyImage, 120)} alt="" /></span>
                 <span className="conversation-copy"><span className="conversation-topline"><strong>{conversation.guestName}</strong><small>{conversation.time}</small></span><span className="conversation-property">{conversation.property} · {conversation.dates}</span><span className="conversation-preview">{conversation.preview}</span></span>
-                {conversation.unread > 0 && <span className="unread-badge">{conversation.unread}</span>}
+                {conversation.unread > 0 && <span className="unread-badge" aria-label={`${conversation.unread} message${conversation.unread > 1 ? 's' : ''} reçu${conversation.unread > 1 ? 's' : ''} non lu${conversation.unread > 1 ? 's' : ''}`}>Reçu <span>{conversation.unread}</span></span>}
               </button>
             )) : <p className="messages-empty">Aucune conversation trouvée.</p>}
           </div>
@@ -1152,8 +1117,8 @@ function MessagesPanel({
             <div className="message-day">Aujourd’hui</div>
             {activeConversation.messages.map((message) => {
               const confirmationLabel = 'Afficher la réservation'
-              const isConfirmation = message.text.includes('Réservation confirmée') && message.text.endsWith(confirmationLabel)
-              return <div className={`message-row ${message.author === 'host' ? 'mine' : ''}`} key={message.id}><div tabIndex={message.author === 'host' && !isConfirmation ? 0 : undefined} onContextMenu={(event) => { if (message.author !== 'host' || isConfirmation) return; event.preventDefault(); setContextMenu({ message, conversationId: activeConversation.id, x: Math.max(8, Math.min(event.clientX, window.innerWidth - 180)), y: Math.max(8, Math.min(event.clientY, window.innerHeight - 100)) }) }} className={`message-bubble ${isConfirmation ? 'booking-confirmation-bubble' : ''}`}>
+              const isConfirmation = message.author === 'system' && message.text.includes('Réservation confirmée') && message.text.endsWith(confirmationLabel)
+              return <div className={`message-row ${message.author === 'host' ? 'mine' : message.author === 'system' ? 'system' : ''}`} key={message.id}><div tabIndex={message.author === 'host' ? 0 : undefined} onContextMenu={(event) => { if (message.author !== 'host') return; event.preventDefault(); setContextMenu({ message, conversationId: activeConversation.id, x: Math.max(8, Math.min(event.clientX, window.innerWidth - 180)), y: Math.max(8, Math.min(event.clientY, window.innerHeight - 100)) }) }} className={`message-bubble ${isConfirmation ? 'booking-confirmation-bubble' : ''}`}>
                 {isConfirmation ? <><div className="message-html" dangerouslySetInnerHTML={{ __html: messageHtml(message.text.slice(0, -confirmationLabel.length).trim()) }} /><button className="booking-message-link" type="button" onClick={() => activeConversation.reservation && onShowReservation(activeConversation.reservation)}>{confirmationLabel} <ArrowRight size={12} /></button></> : <div className="message-html" dangerouslySetInnerHTML={{ __html: messageHtml(message.text) }} />}
                 <Attachments files={message.attachments ?? []} token={token} />
                 <small>{message.time}{message.author === 'host' && <span> · ✓✓</span>}</small>

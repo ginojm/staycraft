@@ -1,0 +1,11 @@
+git branch --show-current
+git status --short --branch
+npm run build
+git diff --check
+git status --short
+git diff --stat
+git add -A
+git diff --cached --check
+git diff --cached --name-only
+git commit -m "fix: isolate host listing integration tests from local database configuration"
+git push origin develop

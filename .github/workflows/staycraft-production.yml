@@ -1,89 +1,134 @@
-
 name: StayCraft - CI/CD Production
 
 on:
+  push:
+    branches:
+      - main
   workflow_dispatch:
-    inputs:
-      operation:
-        description: "Operation Production"
-        required: true
-        default: check
-        type: choice
-        options:
-          - check
-          - deploy
 
-permissions: {}
+permissions:
+  contents: read
 
 concurrency:
   group: staycraft-production
   cancel-in-progress: false
 
+env:
+  TEST_DATABASE_URL: postgres://postgres:ci_temporary_only@127.0.0.1:5432/postgres
+  DOTENV_CONFIG_PATH: __staycraft_no_local_env__
+
 jobs:
-  production:
-
-    name: Promotion StayCraft Production
-
-    if: github.ref == 'refs/heads/main'
-
+  test:
+    name: Tests et compilation Production
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_PASSWORD: ci_temporary_only
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 12
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Installer Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24'
+          cache: npm
+      - name: Installer les dependances
+        run: npm ci
+      - name: Executer les tests
+        run: npm test
+      - name: Compiler StayCraft
+        run: npm run build
+      - name: Auditer les dependances de production
+        run: npm audit --omit=dev --audit-level=high
 
-    timeout-minutes: 45
+  publish:
+    name: Construction et publication GHCR Production
+    needs: test
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    permissions:
+      contents: read
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - name: Recuperer le code
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - name: Construire l'image Docker
+        run: |
+          docker build \
+            --platform linux/amd64 \
+            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            -t "ghcr.io/ginojm/staycraft:sha-${GITHUB_SHA}" \
+            .
+      - name: Publier et capturer le digest immuable
+        id: push
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          image="ghcr.io/ginojm/staycraft"
+          tag="${image}:sha-${GITHUB_SHA}"
+          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          docker push "$tag"
+          reference=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | grep -E '^ghcr\.io/ginojm/staycraft@sha256:[a-f0-9]{64}$')
+          digest="${reference##*@}"
+          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "digest=$digest" >> "$GITHUB_OUTPUT"
+          docker logout ghcr.io
 
+  deploy:
+    name: Deploiement automatique VPS Production
+    needs: publish
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    permissions: {}
     environment:
       name: production
       url: https://foyalstays.fr
-
     env:
       VPS_HOST: ${{ vars.VPS_HOST }}
       VPS_PORT: ${{ vars.VPS_PORT }}
       VPS_USER: ${{ vars.VPS_USER }}
       VPS_KNOWN_HOSTS: ${{ vars.VPS_KNOWN_HOSTS }}
-      DEPLOY_ENABLED: ${{ vars.DEPLOY_ENABLED }}
-      OPERATION: ${{ inputs.operation }}
-      IMAGE_DIGEST: sha256:b540955b7c6f4d5891d79ccc18f5dc886c51dc545f6bfcae92de3821d72a6897
-
+      DEPLOY_SUSPENDED: ${{ vars.DEPLOY_SUSPENDED }}
+      IMAGE_DIGEST: ${{ needs.publish.outputs.digest }}
     steps:
-
       - name: Configurer SSH Production
         env:
           VPS_SSH_PRIVATE_KEY: ${{ secrets.VPS_SSH_PRIVATE_KEY }}
         run: |
           set -Eeuo pipefail
           umask 077
-
           mkdir -p ~/.ssh
-
           test -n "$VPS_SSH_PRIVATE_KEY"
           test -n "$VPS_KNOWN_HOSTS"
-
-          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" |
-            tr -d '\r' > ~/.ssh/staycraft_production
-
-          printf '%s\n' "$VPS_KNOWN_HOSTS" |
-            tr -d '\r' > ~/.ssh/known_hosts
-
-          chmod 600 ~/.ssh/staycraft_production
-          chmod 600 ~/.ssh/known_hosts
-
-          ssh-keygen -y -P '' \
-            -f ~/.ssh/staycraft_production \
-            < /dev/null > ~/.ssh/staycraft_production.pub
-
-          FINGERPRINT=$(ssh-keygen -lf \
-            ~/.ssh/staycraft_production.pub |
-            awk '{print $2}')
-
-          EXPECTED="SHA256:mF9RWKjnRL+XApCOPx8Jg5d/6yHG1YzweIn2aj30gyE"
-
-          test "$FINGERPRINT" = "$EXPECTED"
-
-          echo "Cle SSH Production valide"
-
-      - name: Verifier la connexion VPS
+          printf '%s\n' "$VPS_SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/staycraft_production
+          printf '%s\n' "$VPS_KNOWN_HOSTS" | tr -d '\r' > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/staycraft_production ~/.ssh/known_hosts
+          ssh-keygen -y -P '' -f ~/.ssh/staycraft_production < /dev/null > ~/.ssh/staycraft_production.pub
+          fingerprint=$(ssh-keygen -lf ~/.ssh/staycraft_production.pub | awk '{print $2}')
+          test "$fingerprint" = "SHA256:mF9RWKjnRL+XApCOPx8Jg5d/6yHG1YzweIn2aj30gyE"
+      - name: Verifier la connexion et la configuration VPS
         run: |
           set -Eeuo pipefail
-
           ssh \
             -i ~/.ssh/staycraft_production \
             -p "$VPS_PORT" \
@@ -93,19 +138,14 @@ jobs:
             -o StrictHostKeyChecking=yes \
             -o ConnectTimeout=20 \
             "$VPS_USER@$VPS_HOST" check
-
-      - name: Deployer FoyalStays
-        if: inputs.operation == 'deploy'
+      - name: Deployer le digest Production
         run: |
           set -Eeuo pipefail
-
-          if [[ "$DEPLOY_ENABLED" != "true" ]]; then
-            echo "::error::Deploiement Production desactive"
+          if [[ "${DEPLOY_SUSPENDED:-false}" == "true" ]]; then
+            echo "::error::Deploiement Production suspendu par le coupe-circuit d'urgence"
             exit 1
           fi
-
           [[ "$IMAGE_DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
-
           ssh \
             -i ~/.ssh/staycraft_production \
             -p "$VPS_PORT" \
@@ -117,9 +157,28 @@ jobs:
             -o ServerAliveInterval=30 \
             "$VPS_USER@$VPS_HOST" \
             "deploy $IMAGE_DIGEST"
-
       - name: Nettoyer la cle SSH
         if: always()
         run: |
-          rm -f ~/.ssh/staycraft_production
-          rm -f ~/.ssh/staycraft_production.pub
+          rm -f ~/.ssh/staycraft_production ~/.ssh/staycraft_production.pub
+
+  notify:
+    name: Résultat du pipeline Production
+    needs: [test, publish, deploy]
+    if: always()
+    runs-on: ubuntu-24.04
+    permissions: {}
+    steps:
+      - name: Publier le résumé
+        env:
+          TEST_RESULT: ${{ needs.test.result }}
+          PUBLISH_RESULT: ${{ needs.publish.result }}
+          DEPLOY_RESULT: ${{ needs.deploy.result }}
+        run: |
+          {
+            echo "## StayCraft Production"
+            echo ""
+            echo "- Tests : $TEST_RESULT"
+            echo "- Publication GHCR : $PUBLISH_RESULT"
+            echo "- Déploiement VPS : $DEPLOY_RESULT"
+          } >> "$GITHUB_STEP_SUMMARY"

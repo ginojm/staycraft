@@ -4,6 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import pg from 'pg'
+import { expectedMigrationNames } from './migration-manifest.js'
 
 test('production initialization is isolated, conservative and idempotent', { skip: !process.env.TEST_DATABASE_URL }, async () => {
   const admin = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL })
@@ -24,6 +25,7 @@ test('production initialization is isolated, conservative and idempotent', { ski
     await db.connect()
     try {
       const { initializeProduction } = await import('./production-init.js')
+      const lastMigration = expectedMigrationNames().at(-1)
       const previous = process.env.APP_ENV
       const previousDbName = process.env.PRODUCTION_DATABASE_NAME
       try {
@@ -34,6 +36,15 @@ test('production initialization is isolated, conservative and idempotent', { ski
         process.env.PRODUCTION_DATABASE_NAME = dbName
         await assert.rejects(initializeProduction(db, true), /identity marker/)
         await db.query(`COMMENT ON DATABASE "${dbName}" IS 'staycraft:production-initialization-allowed'`)
+        await db.query('DELETE FROM schema_migrations WHERE name=$1', [lastMigration])
+        await assert.rejects(initializeProduction(db, true), { message: `Missing applied migration: ${lastMigration}` })
+        await db.query('INSERT INTO schema_migrations (name) VALUES ($1)', [lastMigration])
+        await db.query("INSERT INTO schema_migrations (name) VALUES ('999_unknown.sql')")
+        await assert.rejects(initializeProduction(db, true), { message: 'Unknown applied migration: 999_unknown.sql' })
+        await db.query("DELETE FROM schema_migrations WHERE name='999_unknown.sql'")
+        await db.query('ALTER TABLE scheduled_messages DROP COLUMN send_time')
+        await assert.rejects(initializeProduction(db, true), /Production schema incompatible/)
+        await db.query('ALTER TABLE scheduled_messages ADD COLUMN send_time time')
         const beforeBoot = spawnSync(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, encoding: 'utf8', timeout: 20000 })
         assert.equal(beforeBoot.status, 1, JSON.stringify({ error: beforeBoot.error?.message, signal: beforeBoot.signal, stdout: beforeBoot.stdout, stderr: beforeBoot.stderr }))
         assert.match(beforeBoot.stderr, /initialization is required/)
@@ -71,7 +82,7 @@ test('production initialization is isolated, conservative and idempotent', { ski
       }
     } finally { await db.end() }
   } finally {
-    await admin.query(`DROP DATABASE IF EXISTS "${dbName}" WITH (FORCE)`)
+    await admin.query(`DROP DATABASE IF EXISTS "${dbName}"`)
     await admin.query(`DROP ROLE IF EXISTS "${roleName}"`)
     await admin.end()
   }
