@@ -162,14 +162,14 @@ export async function calculatePricingQuote(client, input) {
   const listing = listingResult.rows[0]
   if (!listing) throw Object.assign(new Error('Ce logement n’est plus disponible.'), { statusCode: 404 })
   if (input.guests > Number(listing.max_guests)) throw Object.assign(new Error(`Ce logement accepte au maximum ${listing.max_guests} voyageurs.`), { statusCode: 400 })
-  const [rules, addons, services, platform, policy, taxProfileResult] = await Promise.all([
-    client.query('SELECT * FROM listing_pricing_rules WHERE listing_id = $1 AND enabled = true ORDER BY priority DESC', [input.listingId]),
-    client.query('SELECT id, code, name, price, price_unit, active FROM booking_addons WHERE id = ANY($1::uuid[]) AND active = true', [input.requestedAddons.map((item) => item.id)]),
-    client.query('SELECT id, code, name, amount_cents, billing_unit, active, commissionable FROM listing_services WHERE listing_id = $1 AND active = true', [input.listingId]),
-    client.query('SELECT * FROM pricing_platform_settings WHERE id = true'),
-    client.query(`SELECT * FROM pricing_commission_policies WHERE enabled = true AND ((scope = 'listing' AND scope_id = $1) OR (scope = 'host' AND scope_id = $2) OR (scope = 'platform' AND scope_id IS NULL)) AND valid_from <= $3::date AND (valid_to IS NULL OR valid_to >= $3::date) ORDER BY CASE scope WHEN 'listing' THEN 1 WHEN 'host' THEN 2 ELSE 3 END, valid_from DESC LIMIT 1`, [input.listingId, listing.host_id, input.checkIn]),
-    client.query('SELECT * FROM listing_tax_profiles WHERE listing_id = $1', [input.listingId]),
-  ])
+  // A pg Client can execute only one query at a time. Keep these reads sequential,
+  // especially when the caller is inside the booking transaction.
+  const rules = await client.query('SELECT * FROM listing_pricing_rules WHERE listing_id = $1 AND enabled = true ORDER BY priority DESC', [input.listingId])
+  const addons = await client.query('SELECT id, code, name, price, price_unit, active FROM booking_addons WHERE id = ANY($1::uuid[]) AND active = true', [input.requestedAddons.map((item) => item.id)])
+  const services = await client.query('SELECT id, code, name, amount_cents, billing_unit, active, commissionable FROM listing_services WHERE listing_id = $1 AND active = true', [input.listingId])
+  const platform = await client.query('SELECT * FROM pricing_platform_settings WHERE id = true')
+  const policy = await client.query(`SELECT * FROM pricing_commission_policies WHERE enabled = true AND ((scope = 'listing' AND scope_id = $1) OR (scope = 'host' AND scope_id = $2) OR (scope = 'platform' AND scope_id IS NULL)) AND valid_from <= $3::date AND (valid_to IS NULL OR valid_to >= $3::date) ORDER BY CASE scope WHEN 'listing' THEN 1 WHEN 'host' THEN 2 ELSE 3 END, valid_from DESC LIMIT 1`, [input.listingId, listing.host_id, input.checkIn])
+  const taxProfileResult = await client.query('SELECT * FROM listing_tax_profiles WHERE listing_id = $1', [input.listingId])
   const taxProfile = taxProfileResult.rows[0]
   let taxRule = null
   if (taxProfile?.enabled) {
