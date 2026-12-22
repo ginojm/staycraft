@@ -164,21 +164,68 @@ jobs:
               .
           fi
 
-          digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata_file")"
-          [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+          echo "Contrôle 1/7 : extraction du digest depuis les métadonnées Buildx"
+          if ! digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata_file")"; then
+            echo "::error::Impossible d'extraire un digest SHA-256 depuis $metadata_file"
+            exit 1
+          fi
 
-          remote="$(docker buildx imagetools inspect "$image@$digest")"
-          grep -Eq "Digest:[[:space:]]+$digest" <<<"$remote"
-          grep -Eq 'Platform:[[:space:]]+linux/amd64' <<<"$remote"
+          echo "Contrôle 2/7 : validation du format SHA-256 ($digest)"
+          if [[ ! "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Digest Buildx invalide : $digest"
+            exit 1
+          fi
 
-          docker pull "$image@$digest" >/dev/null
-          architecture="$(docker image inspect --format '{{.Architecture}}' "$image@$digest")"
-          [[ "$architecture" == "amd64" ]]
-          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest")"
-          [[ "$revision" == "$GITHUB_SHA" ]]
+          echo "Contrôle 3/7 : vérification du digest du tag distant $tag"
+          if ! tag_remote="$(docker buildx imagetools inspect "$tag")"; then
+            echo "::error::Impossible d'inspecter le tag distant $tag après publication"
+            exit 1
+          fi
+          tag_digest="$(awk '$1 == "Digest:" { print $2; exit }' <<<"$tag_remote")"
+          if [[ "$tag_digest" != "$digest" ]]; then
+            echo "::error::Le digest distant du tag ($tag_digest) ne correspond pas au digest Buildx ($digest)"
+            exit 1
+          fi
+
+          echo "Contrôle 4/7 : vérification de la référence immuable $image@$digest"
+          if ! immutable_remote="$(docker buildx imagetools inspect "$image@$digest")"; then
+            echo "::error::Le manifeste distant $image@$digest est introuvable ou inaccessible"
+            exit 1
+          fi
+          immutable_digest="$(awk '$1 == "Digest:" { print $2; exit }' <<<"$immutable_remote")"
+          if [[ "$immutable_digest" != "$digest" ]]; then
+            echo "::error::Le manifeste immuable ($immutable_digest) ne correspond pas au digest attendu ($digest)"
+            exit 1
+          fi
+
+          echo "Contrôle 5/7 : téléchargement de l'image par digest immuable"
+          if ! docker pull "$image@$digest" >/dev/null; then
+            echo "::error::Impossible de télécharger $image@$digest"
+            exit 1
+          fi
+
+          echo "Contrôle 6/7 : vérification de l'OS et de l'architecture"
+          if ! platform="$(docker image inspect --format '{{.Os}}/{{.Architecture}}' "$image@$digest")"; then
+            echo "::error::Impossible d'inspecter l'image locale téléchargée $image@$digest"
+            exit 1
+          fi
+          if [[ "$platform" != "linux/amd64" ]]; then
+            echo "::error::Architecture inattendue pour $image@$digest : $platform (attendu linux/amd64)"
+            exit 1
+          fi
+
+          echo "Contrôle 7/7 : vérification du SHA du commit dans le label OCI"
+          if ! revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest")"; then
+            echo "::error::Impossible de lire le label org.opencontainers.image.revision"
+            exit 1
+          fi
+          if [[ "$revision" != "$GITHUB_SHA" ]]; then
+            echo "::error::Révision d'image inattendue : $revision (attendu $GITHUB_SHA)"
+            exit 1
+          fi
 
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          echo "Image Buildx Production publiée, téléchargée et vérifiée : $image@$digest ($architecture, $revision)"
+          echo "Image Buildx Production publiée, téléchargée et vérifiée : $image@$digest ($platform, $revision)"
 
   deploy:
     name: Deploiement automatique VPS Production
