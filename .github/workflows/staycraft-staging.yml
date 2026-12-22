@@ -71,7 +71,19 @@ jobs:
           git diff --check
 
       - name: Construire l'image Docker
-        run: docker build --platform linux/amd64 -t staycraft:ci .
+        run: |
+          set -Eeuo pipefail
+          BUILDER="staycraft-validation-${GITHUB_RUN_ID}"
+          trap 'docker buildx rm --force "$BUILDER" >/dev/null 2>&1 || true' EXIT
+          docker buildx create --name "$BUILDER" --driver docker-container --use --bootstrap
+          docker buildx build \
+            --builder "$BUILDER" \
+            --platform linux/amd64 \
+            --provenance=false \
+            --load \
+            -t staycraft:ci \
+            .
+          test "$(docker image inspect --format '{{.Architecture}}' staycraft:ci)" = amd64
 
   publish:
     name: Construction et publication GHCR
@@ -80,7 +92,7 @@ jobs:
     if: github.event_name == 'push' && github.ref == 'refs/heads/develop'
 
     runs-on: ubuntu-24.04
-    timeout-minutes: 25
+    timeout-minutes: 35
 
     permissions:
       contents: read
@@ -95,45 +107,131 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Construire l'image Docker
-        run: |
-          docker build \
-            --platform linux/amd64 \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "ghcr.io/ginojm/staycraft:sha-${GITHUB_SHA}" \
-            .
-
-      - name: Publier dans GHCR
+      - name: Construire et publier dans GHCR
         id: push
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
 
           IMAGE="ghcr.io/ginojm/staycraft"
           TAG="${IMAGE}:sha-${GITHUB_SHA}"
+          BUILDER="staycraft-publish-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+          METADATA_FILE="$(mktemp)"
+
+          cleanup() {
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            docker buildx rm --force "$BUILDER" >/dev/null 2>&1 || true
+            rm -f "$METADATA_FILE"
+          }
+
+          trap cleanup EXIT
 
           printf '%s' "$GHCR_TOKEN" |
             docker login ghcr.io \
               -u "$GITHUB_ACTOR" \
               --password-stdin
 
-          docker push "$TAG"
+          docker buildx create \
+            --name "$BUILDER" \
+            --driver docker-container \
+            --use \
+            --bootstrap
 
-          REFERENCE=$(docker image inspect \
-            --format '{{range .RepoDigests}}{{println .}}{{end}}' \
-            "$TAG" |
-            grep -E '^ghcr\.io/ginojm/staycraft@sha256:[a-f0-9]{64}$')
+          build_and_push() {
+            rm -f "$METADATA_FILE"
 
-          DIGEST="${REFERENCE##*@}"
+            docker buildx build \
+              --builder "$BUILDER" \
+              --platform linux/amd64 \
+              --provenance=false \
+              --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --tag "$TAG" \
+              --metadata-file "$METADATA_FILE" \
+              --push \
+              "$@" \
+              .
+          }
+
+          PUBLISHED=false
+
+          for ATTEMPT in 1 2 3 4; do
+
+            echo "=== Tentative de publication $ATTEMPT/4 ==="
+
+            case "$ATTEMPT" in
+              2) sleep 15 ;;
+              3) sleep 30 ;;
+              4) sleep 60 ;;
+            esac
+
+            EXTRA_ARGS=()
+
+            if [[ "$ATTEMPT" == "4" ]]; then
+              echo "Derniere tentative sans cache"
+
+              EXTRA_ARGS+=(--no-cache)
+            fi
+
+            if build_and_push "${EXTRA_ARGS[@]}"; then
+              PUBLISHED=true
+              break
+            fi
+
+            echo "::warning::Tentative $ATTEMPT en echec"
+          done
+
+          if [[ "$PUBLISHED" != "true" ]]; then
+            echo "::error::Echec de publication GHCR apres 4 tentatives"
+            exit 1
+          fi
+
+          DIGEST="$(jq -er '."containerimage.digest"' "$METADATA_FILE")"
 
           [[ "$DIGEST" =~ ^sha256:[a-f0-9]{64}$ ]]
 
-          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
-          echo "Image publiee : $REFERENCE"
+          echo "Digest publie : $DIGEST"
 
-          docker logout ghcr.io
+          VERIFIED=false
+
+          for DELAY in 0 5 15; do
+            sleep "$DELAY"
+
+            if REMOTE="$(docker buildx imagetools inspect "$TAG")"; then
+              REMOTE_DIGEST="$(awk '$1 == "Digest:" {print $2; exit}' <<< "$REMOTE")"
+
+              if [[ "$REMOTE_DIGEST" == "$DIGEST" ]] &&
+                 docker pull --platform linux/amd64 "$IMAGE@$DIGEST"; then
+                VERIFIED=true
+                break
+              fi
+            fi
+          done
+
+          if [[ "$VERIFIED" != "true" ]]; then
+            echo "::error::Impossible de verifier l'image publiee"
+            exit 1
+          fi
+
+          PLATFORM="$(docker image inspect \
+            --format '{{.Os}}/{{.Architecture}}' \
+            "$IMAGE@$DIGEST")"
+
+          test "$PLATFORM" = "linux/amd64"
+
+          REVISION="$(docker image inspect \
+            --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' \
+            "$IMAGE@$DIGEST")"
+
+          test "$REVISION" = "$GITHUB_SHA"
+
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+
+          echo "=== PUBLICATION GHCR VALIDEE ==="
+          echo "Image : $IMAGE@$DIGEST"
+          echo "Plateforme : $PLATFORM"
+          echo "Revision : $REVISION"
 
   deploy:
     name: Deploiement VPS Staging
