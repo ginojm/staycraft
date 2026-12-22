@@ -21,6 +21,7 @@ import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
 import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
 import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed, calendarSync } from './config.js'
 import { copyableListingFields, copyListingData, slugifyListingTitle } from './host-listing.js'
+import { calculatePricingQuote, persistPricingSnapshot, recordPricingTransactions } from './pricing-engine.js'
 
 const app = express()
 export { app }
@@ -146,7 +147,8 @@ export async function completeStripeCheckout(session, dependencies = {}) {
       if (!draft) throw new Error(`Stripe payment ${session.id} has no checkout draft`)
       if (draft.stripe_session_id !== session.id) throw new Error(`Stripe checkout draft/session mismatch for ${session.id}`)
       const data = draft.payload
-      if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
+      const expectedDraftTotal = data.pricing?.totals?.travelerTotalCents ?? Math.round(data.total * 100)
+      if (session.amount_total !== expectedDraftTotal || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
       reservationId = draft.reservation_id
       if (!reservationId) {
         const status = await availability(client, data.listingId, data.checkIn, data.checkOut)
@@ -158,16 +160,17 @@ export async function completeStripeCheckout(session, dependencies = {}) {
         const result = await client.query(
           `INSERT INTO reservations (listing_id, guest_id, check_in, check_out, guests, price_per_night, service_fee, cleaning_fee, total_amount, status)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'confirmed') RETURNING id`,
-          [data.listingId, draft.guest_id, data.checkIn, data.checkOut, data.guests, data.price, data.serviceFee, data.cleaningFee, data.total],
+          [data.listingId, draft.guest_id, data.checkIn, data.checkOut, data.guests, data.pricing ? Number(data.pricing.nightlyBreakdown[0]?.cents || 0) / 100 : data.price, data.pricing ? Number(data.pricing.totals.serviceFeeCents) / 100 : data.serviceFee, data.pricing ? Number(data.pricing.totals.cleaningCents) / 100 : data.cleaningFee, data.pricing ? Number(data.pricing.totals.travelerTotalCents) / 100 : data.total],
         )
         reservationId = result.rows[0].id
-        for (const addon of data.addons) {
+        for (const addon of (data.pricing?.addons || data.addons)) {
           await client.query(
             `INSERT INTO reservation_addons (reservation_id, addon_id, code_snapshot, name_snapshot, unit_price, quantity, line_total, billing_unit_snapshot)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [reservationId, addon.id, addon.code, addon.name, addon.price, addon.quantity, Math.round(addon.price * 100) * addon.quantity / 100, addon.price_unit],
+            [reservationId, addon.id, addon.code, addon.name, addon.unitCents !== undefined ? Number(addon.unitCents) / 100 : addon.price, addon.quantity, addon.lineTotalCents !== undefined ? Number(addon.lineTotalCents) / 100 : Math.round(addon.price * 100) * addon.quantity / 100, addon.priceUnit || addon.price_unit],
           )
         }
+        if (data.pricing) await persistPricingSnapshot(client, reservationId, data.pricing)
         await client.query('UPDATE checkout_drafts SET reservation_id = $2 WHERE id = $1', [draftId, reservationId])
       }
     }
@@ -259,6 +262,13 @@ export async function completeStripeCheckout(session, dependencies = {}) {
       [reservationId, Number(reservation.total_amount), session.id, `stripe:${session.id}`, JSON.stringify({ checkoutSessionId: session.id })],
     )
     if (!paymentRows.length) throw new Error(`Stripe payment transaction mismatch for ${session.id}`)
+    const snapshotResult = await client.query('SELECT input, nightly_breakdown, gross_lodging_cents, discounts_cents, addons_cents, cleaning_cents, linen_cents, service_fee_cents, tourist_tax_cents, host_commission_cents, traveler_total_cents, host_net_cents, tax_rule_id FROM reservation_pricing_snapshots WHERE reservation_id = $1', [reservation.id])
+    if (snapshotResult.rows[0]) {
+      const snapshot = snapshotResult.rows[0]
+      await recordPricingTransactions(client, reservation.id, { currency: 'EUR', input: snapshot.input, nightlyBreakdown: snapshot.nightly_breakdown, taxRuleId: snapshot.tax_rule_id, totals: {
+        grossLodgingCents: Number(snapshot.gross_lodging_cents), discountsCents: Number(snapshot.discounts_cents), addonsCents: Number(snapshot.addons_cents), cleaningCents: Number(snapshot.cleaning_cents), linenCents: Number(snapshot.linen_cents), serviceFeeCents: Number(snapshot.service_fee_cents), touristTaxCents: Number(snapshot.tourist_tax_cents), hostCommissionCents: Number(snapshot.host_commission_cents), travelerTotalCents: Number(snapshot.traveler_total_cents), hostNetCents: Number(snapshot.host_net_cents),
+      } }, session.id)
+    }
     emailData = {
       to: reservation.email,
       guestName: reservation.guest_name,
@@ -974,6 +984,50 @@ const requireSuperhost = asyncRoute(async (req, res, next) => {
   next()
 })
 
+const pricingSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  commissionModel: z.enum(['traveler_only', 'shared', 'host_only']).optional(),
+  travelerRateBps: z.number().int().min(0).max(10000).optional(),
+  hostRateBps: z.number().int().min(0).max(10000).optional(),
+  travelerMinCents: z.number().int().min(0).nullable().optional(),
+  travelerMaxCents: z.number().int().min(0).nullable().optional(),
+  vatRateBps: z.number().int().min(0).max(10000).optional(),
+}).strict()
+
+app.get('/api/admin/pricing/settings', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
+  const { rows } = await pool.query('SELECT * FROM pricing_platform_settings WHERE id = true')
+  res.json({ settings: rows[0] || null })
+}))
+
+app.patch('/api/admin/pricing/settings', requireAuth, requireSuperhost, validate(pricingSettingsSchema), asyncRoute(async (req, res) => {
+  const fields = {
+    enabled: req.body.enabled,
+    commission_model: req.body.commissionModel,
+    traveler_rate_bps: req.body.travelerRateBps,
+    host_rate_bps: req.body.hostRateBps,
+    traveler_min_cents: req.body.travelerMinCents,
+    traveler_max_cents: req.body.travelerMaxCents,
+    vat_rate_bps: req.body.vatRateBps,
+  }
+  const updates = Object.entries(fields).filter(([, value]) => value !== undefined)
+  if (!updates.length) return res.status(400).json({ error: 'Aucun paramètre tarifaire à modifier.' })
+  const values = [req.userId]
+  const clauses = updates.map(([column, value], index) => { values.push(value); return `${column} = $${index + 2}` })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const before = await client.query('SELECT row_to_json(p) AS state FROM pricing_platform_settings p WHERE id = true FOR UPDATE')
+    const { rows } = await client.query(`UPDATE pricing_platform_settings SET ${clauses.join(', ')}, updated_by = $1, updated_at = now() WHERE id = true RETURNING *`, values)
+    if (!rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Configuration tarifaire introuvable.' }) }
+    await client.query(`INSERT INTO pricing_configuration_history (entity_type, changed_by, before_state, after_state) VALUES ('platform_settings', $1, $2::jsonb, $3::jsonb)`, [req.userId, JSON.stringify(before.rows[0]?.state || null), JSON.stringify(rows[0])])
+    await client.query('COMMIT')
+    res.json({ settings: rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally { client.release() }
+}))
+
 app.get('/api/admin/listings', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
   const { rows } = await pool.query(`${listingSelect} WHERE l.status <> 'archived' GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`)
   res.json({ listings: rows.map((row) => ({ ...listingFromRow(row), address: row.address, wifiNetwork: row.wifi_network, wifiPassword: row.wifi_password, status: row.status })) })
@@ -1176,6 +1230,12 @@ const createBookingSchema = z.object({
   message: 'Une option ne peut être sélectionnée qu’une fois.',
 })
 
+app.post('/api/pricing/quote', requireAuth, validate(createBookingSchema), asyncRoute(async (req, res) => {
+  const requestedAddons = req.body.addOns.length ? req.body.addOns : req.body.addOnIds.map((id) => ({ id, quantity: 1 }))
+  const quote = await calculatePricingQuote(pool, { ...req.body, requestedAddons })
+  res.json(quote)
+}))
+
 app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute(async (req, res) => {
   if (!enableStripePayments) return res.status(503).json({ error: 'Paiements désactivés.' })
   const { listingId, checkIn, checkOut, guests, addOns, addOnIds } = req.body
@@ -1228,21 +1288,16 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
        WHERE listing_id = $1 AND status = 'pending' AND expires_at <= now()`,
       [listingId],
     )
-    const nights = Math.round((Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / 86_400_000)
-    const price = Number(listing.price_per_night)
-    const subtotal = price * nights
-    const serviceFee = Math.round(subtotal * 0.12)
-    const cleaningFee = Number(listing.cleaning_fee)
-    const addonTotalCents = selectedAddons.reduce((sum, addon) => sum + Math.round(addon.price * 100) * addon.quantity, 0)
-    const addonTotal = addonTotalCents / 100
+    const pricing = await calculatePricingQuote(client, { listingId, checkIn, checkOut, guests, requestedAddons })
     const status = await availability(client, listingId, checkIn, checkOut)
     if (!status.available) {
       await client.query('ROLLBACK')
       return res.status(409).json({ error: status.reason === 'stale' ? 'Calendrier externe obsolète : réservation temporairement suspendue.' : 'Ces dates ne sont plus disponibles.' })
     }
     if (!stripe) throw new Error('Stripe unavailable')
-    const total = subtotal + serviceFee + cleaningFee + addonTotal
-    const payload = { listingId, checkIn, checkOut, guests, price, serviceFee, cleaningFee, total, addons: selectedAddons }
+    const totalCents = pricing.totals.travelerTotalCents
+    const total = totalCents / 100
+    const payload = { listingId, checkIn, checkOut, guests, price: pricing.nightlyBreakdown[0].cents / 100, serviceFee: pricing.totals.serviceFeeCents / 100, cleaningFee: pricing.totals.cleaningCents / 100, total, addons: pricing.addons, pricing }
     const draftResult = await client.query(
       'INSERT INTO checkout_drafts (guest_id, payload) VALUES ($1, $2::jsonb) RETURNING id',
       [req.userId, JSON.stringify(payload)],

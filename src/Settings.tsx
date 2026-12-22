@@ -4,6 +4,7 @@ import { apiRequest } from './api'
 import ScheduledMessages from './ScheduledMessages'
 import Payouts from './Payouts'
 import { photoUrl, type Stay } from './data'
+import PricingSettings from './PricingSettings'
 
 type ManagedStay = Stay & { status: string }
 type ProjectUser = { id: string; name: string; email: string; avatarUrl: string; createdAt: string; listingCount: number; active: boolean }
@@ -13,7 +14,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
   const [listings, setListings] = useState<ManagedStay[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [page, setPage] = useState<'messages' | 'payouts' | 'admin' | 'listings'>('messages')
+  const [page, setPage] = useState<'messages' | 'payouts' | 'pricing' | 'admin' | 'listings'>('messages')
 
   const load = async () => {
     setLoading(true); setError('')
@@ -42,6 +43,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
         <ul className="settings-navigation-list">
           <li><button aria-current={page === 'messages' ? 'page' : undefined} onClick={() => setPage('messages')}>Messages programmés</button></li>
           <li><button aria-current={page === 'payouts' ? 'page' : undefined} onClick={() => setPage('payouts')}>Versements</button></li>
+          <li><button aria-current={page === 'pricing' ? 'page' : undefined} onClick={() => setPage('pricing')}>Tarification</button></li>
           <li><button aria-current={page === 'admin' ? 'page' : undefined} onClick={() => setPage('admin')}>Administration</button></li>
           <li><button aria-current={page === 'listings' ? 'page' : undefined} onClick={() => setPage('listings')}>Logements</button></li>
         </ul>
@@ -49,6 +51,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
       <div className="settings-page-content">
       {page === 'messages' && <ScheduledMessages token={token} />}
       {page === 'payouts' && <Payouts token={token} />}
+      {page === 'pricing' && <PricingSettings token={token} />}
       {(page === 'admin' || page === 'listings') && <>
       <div className="settings-heading"><div><p className="settings-kicker">ADMINISTRATION DU PROJET</p><h1>{page === 'admin' ? 'Administration' : 'Logements'}</h1><p>{page === 'admin' ? 'Gérez les utilisateurs de votre projet.' : 'Consultez les logements, leurs hôtes et leur statut.'}</p></div><button className="settings-refresh" onClick={() => void load()} disabled={loading}><RefreshCw size={16} /> Actualiser</button></div>
       {error && <p className="wizard-error" role="alert">{error}</p>}

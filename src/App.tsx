@@ -992,7 +992,7 @@ function App() {
 
       {selectedStay && <StayModal stay={selectedStay} onClose={() => setSelectedStay(null)} onFavorite={() => toggleFavorite(selectedStay)} isFavorite={favorites.includes(selectedStay.id)} onBook={() => openBooking(selectedStay)} />}
       {selectedReservation && <ReservationDetailsModal reservation={selectedReservation} onClose={() => setSelectedReservation(null)} />}
-      {bookingStay && <BookingModal stay={bookingStay} addons={bookingAddons} blockedRanges={blockedRanges} initialCheckIn={checkIn} initialCheckOut={checkOut} initialGuests={guests} onClose={() => { setBookingStay(null); setPreviewAddon(null) }} onPreviewAddon={setPreviewAddon} onConfirm={confirmBooking} />}
+      {bookingStay && <BookingModal token={token} stay={bookingStay} addons={bookingAddons} blockedRanges={blockedRanges} initialCheckIn={checkIn} initialCheckOut={checkOut} initialGuests={guests} onClose={() => { setBookingStay(null); setPreviewAddon(null) }} onPreviewAddon={setPreviewAddon} onConfirm={confirmBooking} />}
       {stripeModalOpen && stripeClientSecret && <StripeCheckoutModal clientSecret={stripeClientSecret} onClose={() => { setStripeModalOpen(false); setStripeClientSecret('') }} />}
       {previewAddon && <Modal title={previewAddon.name} subtitle="Aperçu de cette option" onClose={() => setPreviewAddon(null)} wide><div className="addon-preview-modal"><img src={photoUrl(previewAddon.imageUrl, 1400)} alt={previewAddon.name} /><p>{previewAddon.description}</p></div></Modal>}
       {loginOpen && <Modal title={authMode === 'register' ? 'Créez votre compte' : 'Ravi de vous retrouver'} subtitle="Votre compte sécurisé vous suit sur tous vos appareils." onClose={() => { setLoginOpen(false); setPendingStay(null); setPendingFavorite(null); setPendingHost(false) }}><form className="dialog-form" onSubmit={submitLogin}>
@@ -1194,18 +1194,28 @@ function StripeCheckoutModal({ clientSecret, onClose }: { clientSecret: string; 
   return <Modal title="Paiement sécurisé" subtitle="Réglez votre réservation directement dans Foyaltoloman" onClose={onClose} wide><div className="stripe-checkout-shell">{loading && <p className="stripe-checkout-status">Chargement du paiement sécurisé…</p>}{error ? <div className="stripe-checkout-error"><strong>Paiement indisponible</strong><p>{error}</p><button className="button-dark" onClick={onClose}>Fermer</button></div> : <div ref={checkoutContainer} className="stripe-checkout-container" />}</div></Modal>
 }
 
-function BookingModal({ stay, addons, blockedRanges, initialCheckIn, initialCheckOut, initialGuests, onClose, onPreviewAddon, onConfirm }: { stay: Stay; addons: BookingAddon[]; blockedRanges: BookingRange[]; initialCheckIn: string; initialCheckOut: string; initialGuests: number; onClose: () => void; onPreviewAddon: (addon: BookingAddon) => void; onConfirm: (stay: Stay, checkIn: string, checkOut: string, guests: number, addOns: { id: string; quantity: number }[]) => void }) {
+function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, initialCheckOut, initialGuests, onClose, onPreviewAddon, onConfirm }: { token: string; stay: Stay; addons: BookingAddon[]; blockedRanges: BookingRange[]; initialCheckIn: string; initialCheckOut: string; initialGuests: number; onClose: () => void; onPreviewAddon: (addon: BookingAddon) => void; onConfirm: (stay: Stay, checkIn: string, checkOut: string, guests: number, addOns: { id: string; quantity: number }[]) => void }) {
   const [start, setStart] = useState(initialCheckIn)
   const [end, setEnd] = useState(initialCheckOut)
   const [guestCount, setGuestCount] = useState(initialGuests)
   const [selectedAddonQuantities, setSelectedAddonQuantities] = useState<Record<string, number>>({})
   const nights = nightCount(start, end)
-  const subtotal = stay.price * nights
-  const serviceFee = Math.round(subtotal * 0.12)
+  const [quote, setQuote] = useState<{ totals: { grossLodgingCents: number; cleaningCents: number; serviceFeeCents: number; touristTaxCents: number; travelerTotalCents: number }; nightlyBreakdown: { cents: number }[] } | null>(null)
+  const [quoteError, setQuoteError] = useState('')
   const selectedAddons = addons.flatMap((addon) => {
     const quantity = selectedAddonQuantities[addon.id]
     return quantity ? [{ ...addon, quantity }] : []
   })
+  useEffect(() => {
+    let active = true
+    setQuoteError('')
+    void apiRequest<typeof quote>('/pricing/quote', token, { method: 'POST', body: JSON.stringify({ listingId: stay.id, checkIn: start, checkOut: end, guests: guestCount, addOns: selectedAddons.map(({ id, quantity }) => ({ id, quantity })) }) })
+      .then((result) => { if (active) setQuote(result) })
+      .catch((error) => { if (active) { setQuote(null); setQuoteError(error instanceof Error ? error.message : 'Le devis est indisponible.') } })
+    return () => { active = false }
+  }, [token, stay.id, start, end, guestCount, JSON.stringify(selectedAddons.map(({ id, quantity }) => ({ id, quantity })))])
+  const subtotal = quote ? quote.totals.grossLodgingCents / 100 : stay.price * nights
+  const serviceFee = quote ? quote.totals.serviceFeeCents / 100 : Math.round(subtotal * 0.12)
   const addonsTotal = selectedAddons.reduce((total, addon) => total + addon.price * addon.quantity, 0)
   const groupedAddons = addonCategories
     .map((category) => ({ category, items: addons.filter((addon) => addon.category === category) }))
@@ -1274,9 +1284,11 @@ function BookingModal({ stay, addons, blockedRanges, initialCheckIn, initialChec
         <div><span>Frais de service</span><span>{serviceFee} €</span></div>
         <div><span>Ménage</span><span>{formatEuro(stay.cleaningFee)}</span></div>
         {selectedAddons.map((addon) => <div key={addon.id}><span>{addon.name}{addon.priceUnit === 'hour' ? ` × ${addon.quantity} h` : ''}</span><span>{formatEuro(addon.price * addon.quantity)}</span></div>)}
-        <div className="price-total-line"><strong>Total</strong><strong>{formatEuro(subtotal + serviceFee + stay.cleaningFee + addonsTotal)}</strong></div>
+        {quote?.totals.touristTaxCents ? <div><span>Taxe de sÃ©jour</span><span>{formatEuro(quote.totals.touristTaxCents / 100)}</span></div> : null}
+        <div className="price-total-line"><strong>Total</strong><strong>{formatEuro(quote ? quote.totals.travelerTotalCents / 100 : subtotal + serviceFee + stay.cleaningFee + addonsTotal)}</strong></div>
       </div>
-      <button className="button-dark full-button" type="submit">Payer avec Stripe <Check size={17} /></button>
+      {quoteError && <p className="wizard-error" role="alert">{quoteError}</p>}
+      <button className="button-dark full-button" type="submit" disabled={!quote || Boolean(quoteError)}>Payer avec Stripe <Check size={17} /></button>
       <p className="form-note">Votre réservation sera enregistrée uniquement après confirmation du paiement.</p>
     </form>
   </Modal>
