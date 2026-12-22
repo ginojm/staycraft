@@ -5,6 +5,20 @@ export const parseBoolean = (value, fallback) => {
   throw new Error('Invalid boolean environment value')
 }
 
+export function parseScheduledConfirmationsNotBefore(value) {
+  if (value === undefined || value === '') return null
+  const raw = String(value).trim()
+  if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(raw)) {
+    throw new Error('Invalid SCHEDULED_CONFIRMATIONS_NOT_BEFORE: expected an ISO 8601 UTC timestamp ending in Z')
+  }
+  const parsed = new Date(raw)
+  const normalized = raw.replace(/\.([0-9]+)Z$/, (_, fraction) => `.${fraction.padEnd(3, '0')}Z`).replace(/T(\d{2}:\d{2}:\d{2})Z$/, 'T$1.000Z')
+  if (!Number.isFinite(parsed.getTime()) || parsed.toISOString() !== normalized) {
+    throw new Error('Invalid SCHEDULED_CONFIRMATIONS_NOT_BEFORE: invalid calendar date')
+  }
+  return parsed.toISOString()
+}
+
 export function resolveConfig(env = process.env) {
   const appEnv = env.APP_ENV || 'development'
   if (!['development', 'staging', 'production'].includes(appEnv)) throw new Error('Invalid APP_ENV')
@@ -12,6 +26,10 @@ export function resolveConfig(env = process.env) {
   if (!['disabled', 'test', 'live'].includes(stripeMode)) throw new Error('Invalid STRIPE_MODE')
   const enableStripePayments = parseBoolean(env.ENABLE_STRIPE_PAYMENTS, false)
   const enableScheduledMessages = parseBoolean(env.ENABLE_SCHEDULED_MESSAGES, false)
+  const scheduledConfirmationsNotBefore = parseScheduledConfirmationsNotBefore(env.SCHEDULED_CONFIRMATIONS_NOT_BEFORE)
+  const scheduledConfirmationConfigError = appEnv === 'production' && enableScheduledMessages && !scheduledConfirmationsNotBefore
+    ? 'SCHEDULED_CONFIRMATIONS_NOT_BEFORE is required when scheduled messages are enabled in production'
+    : null
   const enablePayouts = parseBoolean(env.ENABLE_PAYOUTS, false)
   const enableAirbnbSync = parseBoolean(env.ENABLE_AIRBNB_SYNC, false)
   const enableCalendarSync = parseBoolean(env.ENABLE_CALENDAR_SYNC, false)
@@ -49,13 +67,13 @@ export function resolveConfig(env = process.env) {
     if (!env.STRIPE_PUBLISHABLE_KEY?.startsWith(`pk_${suffix}_`)) throw new Error('Stripe publishable key does not match mode')
     if (!env.STRIPE_WEBHOOK_SECRET?.startsWith('whsec_')) throw new Error('Stripe webhook secret required')
   }
-  return { appEnv, stripeMode, enableStripePayments, enableScheduledMessages, enablePayouts, enableAirbnbSync, calendarSync }
+  return { appEnv, stripeMode, enableStripePayments, enableScheduledMessages, scheduledConfirmationsNotBefore, scheduledConfirmationConfigError, enablePayouts, enableAirbnbSync, calendarSync }
 }
 
 const config = resolveConfig()
 export const isStaging = config.appEnv === 'staging'
 export const trustedProxy = process.env.TRUSTED_PROXY_IP?.trim() || ''
-export const { stripeMode, enableStripePayments, enableScheduledMessages, enablePayouts, enableAirbnbSync } = config
+export const { stripeMode, enableStripePayments, enableScheduledMessages, scheduledConfirmationsNotBefore, scheduledConfirmationConfigError, enablePayouts, enableAirbnbSync } = config
 export const calendarSync = config.calendarSync
 export const privilegedRoles = new Set(['admin', 'superhost'])
 

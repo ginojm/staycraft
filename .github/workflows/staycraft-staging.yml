@@ -54,13 +54,24 @@ jobs:
         run: npm ci
 
       - name: Executer les tests
-        run: npm test
+        run: for run in 1 2 3; do npm test; done
 
       - name: Compiler StayCraft
         run: npm run build
 
       - name: Audit des dependances de production
         run: npm audit --omit=dev --audit-level=high
+
+      - name: Verifier Compose et le diff
+        env:
+          POSTGRES_PASSWORD: ci_temporary_only
+          JWT_SECRET: ci_jwt_secret_for_compose_validation_only
+        run: |
+          docker compose config
+          git diff --check
+
+      - name: Construire l'image Docker
+        run: docker build --platform linux/amd64 -t staycraft:ci .
 
   publish:
     name: Construction et publication GHCR
