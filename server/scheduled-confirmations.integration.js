@@ -25,10 +25,10 @@ try {
   process.env.SCHEDULED_CONFIRMATIONS_NOT_BEFORE = cutoff
   ;({ pool } = await import('./db.js'))
   const { deliverScheduledMessage, runScheduledMessagesOnce } = await import('./scheduled-messages.js')
-  const owner = '10000000-0000-4000-8000-000000000001'
-  const guest = '10000000-0000-4000-8000-000000000002'
-  const listing = '20000000-0000-4000-8000-000000000001'
-  await pool.query(`INSERT INTO users (id,full_name,email) VALUES ($1,'Owner','owner@test.invalid'),($2,'Guest','guest@test.invalid')`, [owner, guest])
+  const owner = randomUUID()
+  const guest = randomUUID()
+  const listing = randomUUID()
+  await pool.query(`INSERT INTO users (id,full_name,email) VALUES ($1,'Owner',$3),($2,'Guest',$4)`, [owner, guest, `owner-${owner}@test.invalid`, `guest-${guest}@test.invalid`])
   await pool.query(`INSERT INTO listings (id,host_id,title,description,city,category,price_per_night,cover_image_url)
     VALUES ($1,$2,'Test listing','Test description','Fort-de-France','house',100,'')`, [listing, owner])
   const template = (event = 'confirmed', enabled = true) => pool.query(`INSERT INTO scheduled_messages (owner_id,name,body,event,enabled)
