@@ -80,27 +80,105 @@ jobs:
           persist-credentials: false
       - name: Construire l'image Docker
         run: |
-          docker build \
+          set -Eeuo pipefail
+          builder="staycraft-production-validation-${GITHUB_RUN_ID}"
+          trap 'docker buildx rm --force "$builder" >/dev/null 2>&1 || true' EXIT
+          docker buildx create --name "$builder" --driver docker-container --use --bootstrap
+          docker buildx build \
+            --builder "$builder" \
             --platform linux/amd64 \
-            --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
-            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
-            -t "ghcr.io/ginojm/staycraft:sha-${GITHUB_SHA}" \
+            --provenance=false \
+            --load \
+            -t staycraft:ci \
             .
+          test "$(docker image inspect --format '{{.Architecture}}' staycraft:ci)" = amd64
       - name: Publier et capturer le digest immuable
         id: push
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          set -euo pipefail
+          set -Eeuo pipefail
           image="ghcr.io/ginojm/staycraft"
           tag="${image}:sha-${GITHUB_SHA}"
-          printf '%s' "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
-          docker push "$tag"
-          reference=$(docker image inspect --format '{{range .RepoDigests}}{{println .}}{{end}}' "$tag" | grep -E '^ghcr\.io/ginojm/staycraft@sha256:[a-f0-9]{64}$')
-          digest="${reference##*@}"
+          builder="staycraft-production-publish-${GITHUB_RUN_ID}"
+          metadata_file="$(mktemp)"
+
+          cleanup() {
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            docker buildx rm --force "$builder" >/dev/null 2>&1 || true
+            rm -f "$metadata_file"
+          }
+          trap cleanup EXIT
+
+          printf '%s' "$GHCR_TOKEN" |
+            docker login ghcr.io \
+              -u "$GITHUB_ACTOR" \
+              --password-stdin >/dev/null
+
+          docker buildx create \
+            --name "$builder" \
+            --driver docker-container \
+            --use \
+            --bootstrap
+
+          build_and_push() {
+            rm -f "$metadata_file"
+            docker buildx build \
+              --builder "$builder" \
+              --platform linux/amd64 \
+              --provenance=false \
+              --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --tag "$tag" \
+              --cache-from "type=gha,scope=staycraft-production" \
+              --cache-to "type=gha,mode=max,scope=staycraft-production" \
+              --metadata-file "$metadata_file" \
+              --push \
+              .
+          }
+
+          published=false
+          for delay in 0 15 30; do
+            if (( delay > 0 )); then sleep "$delay"; fi
+            if build_and_push; then
+              published=true
+              break
+            fi
+            echo "::warning::Publication Buildx Production échouée; nouvelle tentative après ${delay}s"
+          done
+
+          if [[ "$published" != true ]]; then
+            echo "::warning::Quatrième tentative Buildx Production sans cache après 60s"
+            sleep 60
+            rm -f "$metadata_file"
+            docker buildx build \
+              --builder "$builder" \
+              --platform linux/amd64 \
+              --provenance=false \
+              --no-cache \
+              --label "org.opencontainers.image.source=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+              --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+              --tag "$tag" \
+              --metadata-file "$metadata_file" \
+              --push \
+              .
+          fi
+
+          digest="$(jq -er '."containerimage.digest" | select(test("^sha256:[0-9a-f]{64}$"))' "$metadata_file")"
           [[ "$digest" =~ ^sha256:[a-f0-9]{64}$ ]]
+
+          remote="$(docker buildx imagetools inspect "$image@$digest")"
+          grep -Eq "Digest:[[:space:]]+$digest" <<<"$remote"
+          grep -Eq 'Platform:[[:space:]]+linux/amd64' <<<"$remote"
+
+          docker pull "$image@$digest" >/dev/null
+          architecture="$(docker image inspect --format '{{.Architecture}}' "$image@$digest")"
+          [[ "$architecture" == "amd64" ]]
+          revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$image@$digest")"
+          [[ "$revision" == "$GITHUB_SHA" ]]
+
           echo "digest=$digest" >> "$GITHUB_OUTPUT"
-          docker logout ghcr.io
+          echo "Image Buildx Production publiée, téléchargée et vérifiée : $image@$digest ($architecture, $revision)"
 
   deploy:
     name: Deploiement automatique VPS Production
