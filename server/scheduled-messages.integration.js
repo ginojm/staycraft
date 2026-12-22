@@ -11,12 +11,15 @@ url.pathname = `/${database}`
 
 if (process.env.TEST_SCHEDULED_MODE === 'disabled') {
   process.env.DATABASE_URL = adminUrl
+  const { pool } = await import('./db.js')
   const { runScheduledMessagesOnce } = await import('./scheduled-messages.js')
   assert.deepEqual(await runScheduledMessagesOnce(), { enabled: false, skipped: true, reason: 'disabled' })
+  await pool.end()
   process.exit(0)
 }
 
 await admin.connect()
+let testPool
 try {
   await admin.query(`CREATE DATABASE "${database}"`)
   const migration = spawnSync(process.execPath, ['server/migrate.js'], {
@@ -30,6 +33,7 @@ try {
   process.env.NODE_ENV = 'production'
   process.env.ENABLE_SCHEDULED_MESSAGES = 'true'
   const { pool } = await import('./db.js')
+  testPool = pool
   const { deliverScheduledMessage, runScheduledMessagesOnce } = await import('./scheduled-messages.js')
   const owner = '10000000-0000-4000-8000-000000000001'
   const guest = '10000000-0000-4000-8000-000000000002'
@@ -105,8 +109,8 @@ try {
   assert.ok(state.rows[0].last_sent_count >= 0)
   const runs = await pool.query('SELECT count(*)::int AS count FROM scheduled_message_runs')
   assert.ok(runs.rows[0].count >= 6)
-  await pool.end()
 } finally {
+  await testPool?.end().catch(() => {})
   await admin.query(`DROP DATABASE IF EXISTS "${database}" WITH (FORCE)`).catch(() => {})
   await admin.end()
 }

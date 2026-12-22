@@ -16,6 +16,7 @@ test('scheduled confirmation activation is a persistent UTC instant', () => {
   assert.equal(config.resolveConfig({ APP_ENV: 'staging', SCHEDULED_CONFIRMATIONS_NOT_BEFORE: '' }).scheduledConfirmationsNotBefore, null)
   assert.equal(config.resolveConfig({ APP_ENV: 'production', ENABLE_SCHEDULED_MESSAGES: 'false', ...productionMail }).scheduledConfirmationConfigError, null)
   assert.match(config.resolveConfig({ APP_ENV: 'production', ENABLE_SCHEDULED_MESSAGES: 'true', ...productionMail }).scheduledConfirmationConfigError, /required/)
+  assert.equal(config.resolveConfig({ APP_ENV: 'production', ENABLE_SCHEDULED_MESSAGES: 'true', SCHEDULED_CONFIRMATIONS_NOT_BEFORE: '2026-12-22T15:00:00Z', ...productionMail }).scheduledConfirmationConfigError, null)
   assert.throws(() => config.parseScheduledConfirmationsNotBefore('2026-12-22T15:00:00+00:00'))
   assert.throws(() => config.parseScheduledConfirmationsNotBefore('2026-02-30T15:00:00Z'))
 })

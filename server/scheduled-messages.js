@@ -223,7 +223,7 @@ export async function runScheduledMessagesOnce({ trigger = 'interval', reservati
         console.error('[ScheduledMessages] delivery failed', { code })
       }
     }
-    const reasons = await client.query(reasonCountsSql)
+    const reasons = await client.query(reasonCountsSql, [scheduledConfirmationsNotBefore])
     for (const row of reasons.rows) reasonCounts[row.reason] = row.count
     await client.query(`UPDATE scheduled_message_runs SET finished_at=now(),status='completed',eligible_count=$2,sent_count=$3,failed_count=$4,reason_counts=$5::jsonb WHERE id=$1`, [runId, rows.length, sent, failed, JSON.stringify(reasonCounts)])
     await client.query(`UPDATE scheduled_message_worker_state SET last_completed_at=now(),next_run_at=now()+interval '60 seconds',last_status='completed',last_eligible_count=$1,last_sent_count=$2,last_failed_count=$3,last_reason_counts=$4::jsonb,last_error_code=NULL,updated_at=now() WHERE id=true`, [rows.length, sent, failed, JSON.stringify(reasonCounts)])
@@ -238,10 +238,10 @@ export async function runScheduledMessagesOnce({ trigger = 'interval', reservati
   }
 }
 
-export async function deliverScheduledMessage(templateId, reservationId, sanitize) {
+export async function deliverScheduledMessage(templateId, reservationId, sanitize, { automatic = true } = {}) {
   if (!enableScheduledMessages) return false
   if (scheduledConfirmationConfigError) return false
-  return deliver(templateId, reservationId, sanitize, { automatic: true })
+  return deliver(templateId, reservationId, sanitize, { automatic })
 }
 
 async function deliver(templateId, reservationId, sanitize, { allowCompleted = false, automatic = false } = {}) {
