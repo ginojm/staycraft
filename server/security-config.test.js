@@ -10,6 +10,16 @@ test('staging disables automatic messages and payouts by default', () => {
   assert.equal(config.enablePayouts, false)
 })
 
+test('scheduled confirmation activation is a persistent UTC instant', () => {
+  const productionMail = { SMTP_HOST: 'smtp.example.org', SMTP_TLS_MODE: 'starttls', SMTP_USER: 'sender', SMTP_PASSWORD: 'placeholder', SMTP_FROM: 'StayCraft <hello@example.org>' }
+  assert.equal(config.parseScheduledConfirmationsNotBefore('2026-12-22T15:00:00Z'), '2026-12-22T15:00:00.000Z')
+  assert.equal(config.resolveConfig({ APP_ENV: 'staging', SCHEDULED_CONFIRMATIONS_NOT_BEFORE: '' }).scheduledConfirmationsNotBefore, null)
+  assert.equal(config.resolveConfig({ APP_ENV: 'production', ENABLE_SCHEDULED_MESSAGES: 'false', ...productionMail }).scheduledConfirmationConfigError, null)
+  assert.match(config.resolveConfig({ APP_ENV: 'production', ENABLE_SCHEDULED_MESSAGES: 'true', ...productionMail }).scheduledConfirmationConfigError, /required/)
+  assert.throws(() => config.parseScheduledConfirmationsNotBefore('2026-12-22T15:00:00+00:00'))
+  assert.throws(() => config.parseScheduledConfirmationsNotBefore('2026-02-30T15:00:00Z'))
+})
+
 test('reverse proxy configuration is an explicit value and never boolean true', () => {
   assert.notEqual(config.trustedProxy, true)
   assert.equal(config.parseBoolean('true', false), true)
