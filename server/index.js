@@ -22,6 +22,7 @@ import { createVerificationToken, hashVerificationToken, verificationResendCoold
 import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed, calendarSync } from './config.js'
 import { copyableListingFields, copyListingData, slugifyListingTitle } from './host-listing.js'
 import { calculatePricingQuote, persistPricingSnapshot, recordPricingTransactions } from './pricing-engine.js'
+import { registerPricingAdminRoutes } from './pricing-admin-routes.js'
 
 const app = express()
 export { app }
@@ -992,6 +993,7 @@ const pricingSettingsSchema = z.object({
   travelerMinCents: z.number().int().min(0).nullable().optional(),
   travelerMaxCents: z.number().int().min(0).nullable().optional(),
   vatRateBps: z.number().int().min(0).max(10000).optional(),
+  commissionBases: z.object({ lodging: z.boolean(), addons: z.boolean(), cleaning: z.boolean(), linen: z.boolean(), touristTax: z.literal(false), deposit: z.literal(false) }).optional(),
 }).strict()
 
 app.get('/api/admin/pricing/settings', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
@@ -1008,11 +1010,12 @@ app.patch('/api/admin/pricing/settings', requireAuth, requireSuperhost, validate
     traveler_min_cents: req.body.travelerMinCents,
     traveler_max_cents: req.body.travelerMaxCents,
     vat_rate_bps: req.body.vatRateBps,
+    commission_bases: req.body.commissionBases ? JSON.stringify(req.body.commissionBases) : undefined,
   }
   const updates = Object.entries(fields).filter(([, value]) => value !== undefined)
   if (!updates.length) return res.status(400).json({ error: 'Aucun paramètre tarifaire à modifier.' })
   const values = [req.userId]
-  const clauses = updates.map(([column, value], index) => { values.push(value); return `${column} = $${index + 2}` })
+  const clauses = updates.map(([column, value], index) => { values.push(value); return `${column} = $${index + 2}${column === 'commission_bases' ? '::jsonb' : ''}` })
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
@@ -1600,6 +1603,7 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+registerPricingAdminRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerCalendarRoutes(app, requireAuth, asyncRoute)
 const calendarWorkerTimer = startCalendarWorker()
 export async function stopBackgroundTasksForTests() {

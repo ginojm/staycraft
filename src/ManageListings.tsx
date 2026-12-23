@@ -2,6 +2,7 @@ import { useEffect, useState, type FormEvent } from 'react'
 import { ArrowRight, Home, Pencil, Pause, Play, Trash2 } from 'lucide-react'
 import { apiRequest } from './api'
 import { photoUrl, type Stay } from './data'
+import HostPricing from './HostPricing'
 
 type ManagedStay = Stay & { status: string; address: string; wifiNetwork: string; wifiPassword: string }
 type HostOption = { id: string; name: string; email: string }
@@ -14,6 +15,7 @@ export default function ManageListings({ token, onClose, onCreate }: { token: st
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [editing, setEditing] = useState<ManagedStay | null>(null)
+  const [pricingListing, setPricingListing] = useState<ManagedStay | null>(null)
   const [search, setSearch] = useState('')
   const load = async () => { const data = await apiRequest<{ listings: ManagedStay[] }>('/admin/listings', token); setListings(data.listings) }
   useEffect(() => {
@@ -52,7 +54,7 @@ export default function ManageListings({ token, onClose, onCreate }: { token: st
     <header className="listing-wizard-header"><span className="listing-wizard-brand"><Home size={25} /> Gérer les annonces</span><button className="wizard-exit" disabled={busy} onClick={onClose}>Retour au site</button></header>
     <main className="manage-listings-main">
       {error && <p className="wizard-error" role="alert">{error}</p>}{notice && <p className="manage-notice" role="status">{notice}</p>}
-      {editing ? <section className="wizard-panel manage-edit" key={editing.id}><h1>Modifier l’annonce</h1><form onSubmit={save}>
+      {pricingListing ? <HostPricing token={token} listingId={pricingListing.id} title={pricingListing.title} onClose={() => setPricingListing(null)} /> : editing ? <section className="wizard-panel manage-edit" key={editing.id}><h1>Modifier l’annonce</h1><form onSubmit={save}>
         <label>Nom du logement<input name="title" defaultValue={editing.title} minLength={3} maxLength={120} required /></label>
         <label>Ville et pays<input name="location" defaultValue={editing.location} maxLength={180} required /></label>
         <label>Adresse complète du logement<input name="address" defaultValue={editing.address} maxLength={500} placeholder="Numéro, rue, code postal, ville" /></label>
@@ -64,7 +66,7 @@ export default function ManageListings({ token, onClose, onCreate }: { token: st
         <label>Frais de ménage (€ par séjour)<input name="cleaningFee" type="number" defaultValue={editing.cleaningFee} min={0} max={100000} step="0.01" required /></label>
         <label>Photo de couverture (URL)<input name="image" type="url" defaultValue={photoUrl(editing.image)} required /></label>
         <label>Description<textarea name="description" defaultValue={editing.description} rows={6} minLength={10} maxLength={5000} required /></label>
-        <div className="manage-actions"><button type="button" className="text-button" disabled={busy} onClick={() => { setEditing(null); setError('') }}>Annuler</button><button className="button-dark" disabled={busy}>{busy ? 'Enregistrement…' : 'Enregistrer les modifications'} <ArrowRight size={16} /></button></div>
+        <div className="manage-actions"><button type="button" className="text-button" disabled={busy} onClick={() => { setEditing(null); setError('') }}>Annuler</button><button type="button" className="text-button" onClick={() => setPricingListing(editing)}>Tarifs et frais</button><button className="button-dark" disabled={busy}>{busy ? 'Enregistrement…' : 'Enregistrer les modifications'} <ArrowRight size={16} /></button></div>
       </form></section> : <>
         <div className="manage-toolbar"><div><h1>Toutes les annonces</h1><p>{listings.length} logement{listings.length > 1 ? 's' : ''} · Espace superhôte</p></div><button className="button-dark" onClick={onCreate}>Créer une annonce <ArrowRight size={16} /></button></div>
         <input className="manage-search" type="search" aria-label="Rechercher une annonce" placeholder="Rechercher un logement ou une ville…" value={search} onChange={(e) => setSearch(e.target.value)} />

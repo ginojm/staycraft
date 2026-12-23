@@ -5,6 +5,7 @@ import ScheduledMessages from './ScheduledMessages'
 import Payouts from './Payouts'
 import { photoUrl, type Stay } from './data'
 import PricingSettings from './PricingSettings'
+import TaxRules from './TaxRules'
 
 type ManagedStay = Stay & { status: string }
 type ProjectUser = { id: string; name: string; email: string; avatarUrl: string; createdAt: string; listingCount: number; active: boolean }
@@ -14,16 +15,18 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
   const [listings, setListings] = useState<ManagedStay[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [page, setPage] = useState<'messages' | 'payouts' | 'pricing' | 'admin' | 'listings'>('messages')
+  const [page, setPage] = useState<'messages' | 'payouts' | 'pricing' | 'tax' | 'admin' | 'listings'>('messages')
+  const [taxRules, setTaxRules] = useState<Array<{ id: string; commune?: string; amount_cents_per_person_night?: number | null; percent_bps?: number | null; valid_from: string; valid_to?: string | null; status: string; source_url?: string | null }>>([])
 
   const load = async () => {
     setLoading(true); setError('')
     try {
-      const [userData, listingData] = await Promise.all([
+      const [userData, listingData, pricingData] = await Promise.all([
         apiRequest<{ users: ProjectUser[] }>('/admin/users', token),
         apiRequest<{ listings: ManagedStay[] }>('/admin/listings', token),
+        apiRequest<{ taxRules: typeof taxRules }>('/admin/pricing/overview', token),
       ])
-      setUsers(userData.users); setListings(listingData.listings)
+      setUsers(userData.users); setListings(listingData.listings); setTaxRules(pricingData.taxRules)
     } catch (e) { setError(e instanceof Error ? e.message : 'Impossible de charger les paramètres.') } finally { setLoading(false) }
   }
 
@@ -44,6 +47,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
           <li><button aria-current={page === 'messages' ? 'page' : undefined} onClick={() => setPage('messages')}>Messages programmés</button></li>
           <li><button aria-current={page === 'payouts' ? 'page' : undefined} onClick={() => setPage('payouts')}>Versements</button></li>
           <li><button aria-current={page === 'pricing' ? 'page' : undefined} onClick={() => setPage('pricing')}>Tarification</button></li>
+          <li><button aria-current={page === 'tax' ? 'page' : undefined} onClick={() => setPage('tax')}>Fiscalité touristique</button></li>
           <li><button aria-current={page === 'admin' ? 'page' : undefined} onClick={() => setPage('admin')}>Administration</button></li>
           <li><button aria-current={page === 'listings' ? 'page' : undefined} onClick={() => setPage('listings')}>Logements</button></li>
         </ul>
@@ -52,6 +56,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
       {page === 'messages' && <ScheduledMessages token={token} />}
       {page === 'payouts' && <Payouts token={token} />}
       {page === 'pricing' && <PricingSettings token={token} />}
+      {page === 'tax' && <TaxRules token={token} rules={taxRules} onSaved={load} />}
       {(page === 'admin' || page === 'listings') && <>
       <div className="settings-heading"><div><p className="settings-kicker">ADMINISTRATION DU PROJET</p><h1>{page === 'admin' ? 'Administration' : 'Logements'}</h1><p>{page === 'admin' ? 'Gérez les utilisateurs de votre projet.' : 'Consultez les logements, leurs hôtes et leur statut.'}</p></div><button className="settings-refresh" onClick={() => void load()} disabled={loading}><RefreshCw size={16} /> Actualiser</button></div>
       {error && <p className="wizard-error" role="alert">{error}</p>}
