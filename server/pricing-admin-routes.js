@@ -34,32 +34,122 @@ const simulationSchema = z.object({
 })
 
 export function registerPricingAdminRoutes(app, auth, admin, route) {
+  const serviceSchema = z.object({
+    code: z.string().trim().min(1).max(50),
+    name: z.string().trim().min(1).max(120),
+    description: z.string().trim().max(5000).nullable().optional(),
+    shortDescription: z.string().trim().max(240).nullable().optional(),
+    longDescription: z.string().trim().max(5000).nullable().optional(),
+    photoUrl: z.string().url().max(2048).nullable().optional(),
+    category: z.enum(['arrival_departure', 'food', 'comfort', 'transport', 'experience', 'other']).default('other'),
+    amountCents: z.number().int().min(0),
+    billingUnit: z.enum(['stay', 'night', 'guest', 'guest_night', 'adult', 'child', 'unit', 'intervention', 'trip', 'hour']),
+    minQuantity: z.number().int().min(1).default(1),
+    maxQuantity: z.number().int().min(1).max(100).default(12),
+    mandatory: z.boolean().default(false),
+    commissionable: z.boolean().default(true),
+    active: z.boolean().default(true),
+    availabilityMode: z.enum(['always', 'scheduled', 'on_request']).default('always'),
+    availableWeekdays: z.array(z.number().int().min(0).max(6)).max(7).default([0, 1, 2, 3, 4, 5, 6]),
+    availableFrom: z.string().regex(/^\\d{2}:\\d{2}$/).nullable().optional(),
+    availableTo: z.string().regex(/^\\d{2}:\\d{2}$/).nullable().optional(),
+    minimumNoticeMinutes: z.number().int().min(0).max(525600).default(0),
+    fulfillmentMode: z.enum(['auto', 'host_approval', 'on_request']).default('auto'),
+    salesChannels: z.array(z.enum(['listing', 'booking', 'post_confirmation', 'pre_arrival', 'in_stay'])).min(1).default(['booking']),
+  }).refine((value) => value.maxQuantity >= value.minQuantity, { message: 'La quantité maximale doit être supérieure ou égale à la quantité minimale.' })
   const ownedListing = async (req, res) => {
-    const result = await pool.query('SELECT id FROM listings WHERE id=$1 AND host_id=$2 AND status <> \'archived\'', [req.params.listingId, req.userId])
+    const result = await pool.query(`SELECT l.id FROM listings l JOIN users u ON u.id=$2
+      WHERE l.id=$1 AND l.status <> 'archived' AND (l.host_id=$2 OR u.role IN ('superhost','admin'))`, [req.params.listingId, req.userId])
     if (!result.rows[0]) { res.status(404).json({ error: 'Logement introuvable.' }); return false }
     return true
   }
   app.get('/api/listings/:listingId/pricing', auth, route(async (req, res) => {
     if (!await ownedListing(req, res)) return
-    const [rules, services, taxProfile] = await Promise.all([
+    const [rules, services, taxProfile, catalog] = await Promise.all([
       pool.query('SELECT * FROM listing_pricing_rules WHERE listing_id=$1 ORDER BY priority DESC, starts_on NULLS LAST', [req.params.listingId]),
       pool.query('SELECT * FROM listing_services WHERE listing_id=$1 ORDER BY sort_order, name', [req.params.listingId]),
       pool.query('SELECT * FROM listing_tax_profiles WHERE listing_id=$1', [req.params.listingId]),
+      pool.query(`SELECT ba.id, ba.code, ba.name, ba.description, ba.price, ba.category, ba.image_url AS "imageUrl", ba.price_unit AS "priceUnit", COALESCE(lba.enabled, true) AS selected
+        FROM booking_addons ba LEFT JOIN listing_booking_addons lba ON lba.addon_id=ba.id AND lba.listing_id=$1
+        WHERE ba.active=true ORDER BY ba.category_order, ba.sort_order, ba.name`, [req.params.listingId]),
     ])
-    res.json({ rules: rules.rows, services: services.rows, taxProfile: taxProfile.rows[0] || null })
+    res.json({ rules: rules.rows, services: services.rows, taxProfile: taxProfile.rows[0] || null, catalog: catalog.rows })
+  }))
+  app.patch('/api/listings/:listingId/pricing/base', auth, route(async (req, res) => {
+    if (!await ownedListing(req, res)) return
+    const data = z.object({ price: z.number().positive().max(100000), cleaningFee: z.number().min(0).max(100000) }).strict().parse(req.body)
+    const result = await pool.query(`UPDATE listings SET price_per_night=$2, cleaning_fee=$3, updated_at=now()
+      WHERE id=$1 AND status <> 'archived' RETURNING id, price_per_night, cleaning_fee`, [req.params.listingId, data.price, data.cleaningFee])
+    if (!result.rows[0]) return res.status(404).json({ error: 'Logement introuvable.' })
+    res.json({ listing: result.rows[0] })
   }))
   app.post('/api/listings/:listingId/pricing/rules', auth, route(async (req, res) => {
     if (!await ownedListing(req, res)) return
-    const schema = z.object({ ruleType: z.enum(['date', 'season', 'weekday', 'weekend', 'weekly_discount', 'monthly_discount', 'last_minute', 'early_bird']), startsOn: z.iso.date().nullable().optional(), endsOn: z.iso.date().nullable().optional(), dayOfWeek: z.number().int().min(0).max(6).nullable().optional(), amountCents: z.number().int().min(0).nullable().optional(), percentBps: z.number().int().min(-10000).max(10000).nullable().optional(), minimumNights: z.number().int().min(1).nullable().optional(), priority: z.number().int().min(-1000).max(1000).default(0), enabled: z.boolean().default(true) }).parse(req.body)
+    const schema = z.object({ ruleType: z.enum(['date', 'season', 'weekday', 'weekend', 'weekly_discount', 'monthly_discount', 'last_minute', 'early_bird']), startsOn: z.iso.date().nullable().optional(), endsOn: z.iso.date().nullable().optional(), dayOfWeek: z.number().int().min(0).max(6).nullable().optional(), amountCents: z.number().int().min(0).nullable().optional(), percentBps: z.number().int().min(-10000).max(10000).nullable().optional(), minimumNights: z.number().int().min(1).nullable().optional(), priority: z.number().int().min(-1000).max(1000).default(0), enabled: z.boolean().default(true) })
     const data = schema.parse(req.body)
     const result = await pool.query(`INSERT INTO listing_pricing_rules (listing_id,rule_type,starts_on,ends_on,day_of_week,amount_cents,percent_bps,minimum_nights,priority,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING *`, [req.params.listingId, data.ruleType, data.startsOn ?? null, data.endsOn ?? null, data.dayOfWeek ?? null, data.amountCents ?? null, data.percentBps ?? null, data.minimumNights ?? null, data.priority, data.enabled])
     res.status(201).json({ rule: result.rows[0] })
   }))
+  app.patch('/api/listings/:listingId/pricing/rules/:ruleId', auth, route(async (req, res) => {
+    if (!await ownedListing(req, res)) return
+    const schema = z.object({ amountCents: z.number().int().min(0).nullable().optional(), percentBps: z.number().int().min(-10000).max(10000).nullable().optional(), enabled: z.boolean().optional() }).strict()
+    const data = schema.parse(req.body)
+    const updates = Object.entries({ amount_cents: data.amountCents, percent_bps: data.percentBps, enabled: data.enabled }).filter(([, value]) => value !== undefined)
+    if (!updates.length) return res.status(400).json({ error: 'Aucune modification.' })
+    const values = [req.params.ruleId, req.params.listingId]
+    const clauses = updates.map(([column, value], index) => { values.push(value); return `${column}=$${index + 3}` })
+    const result = await pool.query(`UPDATE listing_pricing_rules SET ${clauses.join(', ')}, updated_at=now() WHERE id=$1 AND listing_id=$2 RETURNING *`, values)
+    if (!result.rows[0]) return res.status(404).json({ error: 'Règle tarifaire introuvable.' })
+    res.json({ rule: result.rows[0] })
+  }))
   app.post('/api/listings/:listingId/pricing/services', auth, route(async (req, res) => {
     if (!await ownedListing(req, res)) return
-    const data = z.object({ code: z.string().trim().min(1).max(50), name: z.string().trim().min(1).max(120), amountCents: z.number().int().min(0), billingUnit: z.enum(['stay', 'night', 'guest', 'guest_night']), mandatory: z.boolean().default(false), commissionable: z.boolean().default(true) }).parse(req.body)
-    const result = await pool.query(`INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`, [req.params.listingId, data.code, data.name, data.amountCents, data.billingUnit, data.mandatory, data.commissionable])
+    const data = serviceSchema.parse(req.body)
+    const result = await pool.query(`INSERT INTO listing_services (listing_id,code,name,description,short_description,long_description,photo_url,category,amount_cents,billing_unit,min_quantity,max_quantity,mandatory,commissionable,active,availability_mode,available_weekdays,available_from,available_to,minimum_notice_minutes,fulfillment_mode,sales_channels) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22) RETURNING *`, [req.params.listingId, data.code, data.name, data.description ?? null, data.shortDescription ?? null, data.longDescription ?? null, data.photoUrl ?? null, data.category, data.amountCents, data.billingUnit, data.minQuantity, data.maxQuantity, data.mandatory, data.commissionable, data.active, data.availabilityMode, data.availableWeekdays, data.availableFrom ?? null, data.availableTo ?? null, data.minimumNoticeMinutes, data.fulfillmentMode, data.salesChannels])
     res.status(201).json({ service: result.rows[0] })
+  }))
+  app.patch('/api/listings/:listingId/pricing/services/:serviceId', auth, route(async (req, res) => {
+    if (!await ownedListing(req, res)) return
+    const data = serviceSchema.partial().parse(req.body)
+    const columns = { name: data.name, description: data.description, short_description: data.shortDescription, long_description: data.longDescription, photo_url: data.photoUrl, category: data.category, amount_cents: data.amountCents, billing_unit: data.billingUnit, min_quantity: data.minQuantity, max_quantity: data.maxQuantity, mandatory: data.mandatory, commissionable: data.commissionable, active: data.active, availability_mode: data.availabilityMode, available_weekdays: data.availableWeekdays, available_from: data.availableFrom, available_to: data.availableTo, minimum_notice_minutes: data.minimumNoticeMinutes, fulfillment_mode: data.fulfillmentMode, sales_channels: data.salesChannels }
+    const updates = Object.entries(columns).filter(([, value]) => value !== undefined)
+    if (!updates.length) return res.status(400).json({ error: 'Aucune modification.' })
+    const values = [req.params.serviceId, req.params.listingId]
+    const clauses = updates.map(([column, value], index) => { values.push(value); return `${column}=$${index + 3}` })
+    const result = await pool.query(`UPDATE listing_services SET ${clauses.join(', ')}, updated_at=now() WHERE id=$1 AND listing_id=$2 RETURNING *`, values)
+    if (!result.rows[0]) return res.status(404).json({ error: 'Prestation introuvable.' })
+    res.json({ service: result.rows[0] })
+  }))
+  app.delete('/api/listings/:listingId/pricing/services/:serviceId', auth, route(async (req, res) => {
+    if (!await ownedListing(req, res)) return
+    const result = await pool.query('UPDATE listing_services SET active=false, updated_at=now() WHERE id=$1 AND listing_id=$2 RETURNING id', [req.params.serviceId, req.params.listingId])
+    if (!result.rows[0]) return res.status(404).json({ error: 'Prestation introuvable.' })
+    res.json({ archived: true })
+  }))
+  app.patch('/api/listings/:listingId/pricing/catalog/:addonId', auth, route(async (req, res) => {
+    if (!await ownedListing(req, res)) return
+    const data = z.object({ selected: z.boolean() }).strict().parse(req.body)
+    const result = await pool.query(`INSERT INTO listing_booking_addons (listing_id, addon_id, enabled)
+      SELECT $1, id, $3 FROM booking_addons WHERE id=$2 AND active=true
+      ON CONFLICT (listing_id, addon_id) DO UPDATE SET enabled=EXCLUDED.enabled, updated_at=now()
+      RETURNING listing_id, addon_id, enabled`, [req.params.listingId, req.params.addonId, data.selected])
+    if (!result.rows[0]) return res.status(404).json({ error: 'Prestation du catalogue introuvable.' })
+    res.json({ selection: result.rows[0] })
+  }))
+  app.patch('/api/admin/pricing/booking-addons/:addonId', auth, admin, route(async (req, res) => {
+    const data = z.object({
+      name: z.string().trim().min(1).max(120),
+      description: z.string().trim().min(1).max(2000),
+      price: z.number().positive().max(100000),
+      category: z.string().trim().min(1).max(120),
+      imageUrl: z.string().url().max(2048),
+      priceUnit: z.enum(['fixed', 'hour']),
+      active: z.boolean(),
+    }).strict().parse(req.body)
+    const result = await pool.query(`UPDATE booking_addons SET name=$2, description=$3, price=$4, category=$5, image_url=$6, price_unit=$7, active=$8, updated_at=now()
+      WHERE id=$1 RETURNING id, code, name, description, price, category, image_url AS "imageUrl", price_unit AS "priceUnit", active`, [req.params.addonId, data.name, data.description, data.price, data.category, data.imageUrl, data.priceUnit, data.active])
+    if (!result.rows[0]) return res.status(404).json({ error: 'Prestation du catalogue introuvable.' })
+    res.json({ addon: result.rows[0] })
   }))
   app.get('/api/admin/pricing/overview', auth, admin, route(async (_req, res) => {
     const [settings, policies, taxRules, history, listings, hosts] = await Promise.all([

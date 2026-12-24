@@ -107,7 +107,8 @@ export function calculateQuote({ listing, rules = [], addons = [], services = []
   const lodgingNetCents = grossLodgingCents - discount.amount
 
   const available = new Map([...addons, ...services].map((item) => [String(item.id), item]))
-  const selected = requestedAddons.map((requested) => {
+  const mandatoryRequests = services.filter((item) => item.mandatory).map((item) => ({ id: item.id, quantity: 1 }))
+  const selected = [...mandatoryRequests, ...requestedAddons].map((requested) => {
     const item = available.get(String(requested.id))
     if (!item || (item.active === false)) throw new Error('Selected service is not available')
     const quantity = Number(requested.quantity || 1)
@@ -165,7 +166,9 @@ export async function calculatePricingQuote(client, input) {
   // A pg Client can execute only one query at a time. Keep these reads sequential,
   // especially when the caller is inside the booking transaction.
   const rules = await client.query('SELECT * FROM listing_pricing_rules WHERE listing_id = $1 AND enabled = true ORDER BY priority DESC', [input.listingId])
-  const addons = await client.query('SELECT id, code, name, price, price_unit, active FROM booking_addons WHERE id = ANY($1::uuid[]) AND active = true', [input.requestedAddons.map((item) => item.id)])
+  const addons = await client.query(`SELECT ba.id, ba.code, ba.name, ba.price, ba.price_unit, ba.active
+    FROM booking_addons ba LEFT JOIN listing_booking_addons lba ON lba.addon_id=ba.id AND lba.listing_id=$2
+    WHERE ba.id = ANY($1::uuid[]) AND ba.active = true AND COALESCE(lba.enabled, true)`, [input.requestedAddons.map((item) => item.id), input.listingId])
   const services = await client.query('SELECT id, code, name, amount_cents, billing_unit, active, commissionable FROM listing_services WHERE listing_id = $1 AND active = true', [input.listingId])
   const platform = await client.query('SELECT * FROM pricing_platform_settings WHERE id = true')
   const policy = await client.query(`SELECT * FROM pricing_commission_policies WHERE enabled = true AND ((scope = 'listing' AND scope_id = $1) OR (scope = 'host' AND scope_id = $2) OR (scope = 'platform' AND scope_id IS NULL)) AND valid_from <= $3::date AND (valid_to IS NULL OR valid_to >= $3::date) ORDER BY CASE scope WHEN 'listing' THEN 1 WHEN 'host' THEN 2 ELSE 3 END, valid_from DESC LIMIT 1`, [input.listingId, listing.host_id, input.checkIn])
@@ -181,7 +184,7 @@ export async function calculatePricingQuote(client, input) {
       taxRule = result.rows[0]
     }
   }
-  const availableIds = new Set(addons.rows.map((row) => String(row.id)))
+  const availableIds = new Set([...addons.rows, ...services.rows].map((row) => String(row.id)))
   if (input.requestedAddons.some((item) => !availableIds.has(String(item.id)))) throw Object.assign(new Error('Une option sélectionnée n’est plus disponible.'), { statusCode: 400 })
   return calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxProfile, ...input })
 }

@@ -41,7 +41,10 @@ try {
     VALUES ($1,$2,current_date+$3::int,current_date+$4::int,1,100,100,$5,$6) RETURNING id`, [listing, guest, offset, offset + 1, status, createdAt]).then(({ rows }) => rows[0].id)
   const count = (templateId, reservationId) => pool.query('SELECT count(*)::int AS n FROM scheduled_message_deliveries WHERE template_id=$1 AND reservation_id=$2', [templateId, reservationId]).then(({ rows }) => rows[0].n)
 
-  const old = await reservation(new Date(Date.parse(cutoff) - 60_000).toISOString(), 'confirmed', 1)
+  // Keep the arrival message due at every UTC execution time: a 24-hour
+  // reminder for tomorrow depends on the wall-clock hour and made this
+  // integration fixture flaky around midnight.
+  const old = await reservation(new Date(Date.parse(cutoff) - 60_000).toISOString(), 'confirmed', 0)
   const exact = await reservation(cutoff, 'confirmed', 3)
   const fresh = await reservation(new Date(Date.parse(cutoff) + 60_000).toISOString(), 'confirmed', 5)
   const cancelled = await reservation(new Date(Date.parse(cutoff) + 60_000).toISOString(), 'cancelled', 7)

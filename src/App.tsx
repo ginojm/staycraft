@@ -1198,11 +1198,17 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
   const [start, setStart] = useState(initialCheckIn)
   const [end, setEnd] = useState(initialCheckOut)
   const [guestCount, setGuestCount] = useState(initialGuests)
+  const [availableAddons, setAvailableAddons] = useState<BookingAddon[]>(addons)
   const [selectedAddonQuantities, setSelectedAddonQuantities] = useState<Record<string, number>>({})
   const nights = nightCount(start, end)
   const [quote, setQuote] = useState<{ totals: { grossLodgingCents: number; cleaningCents: number; serviceFeeCents: number; touristTaxCents: number; travelerTotalCents: number }; nightlyBreakdown: { cents: number }[] } | null>(null)
   const [quoteError, setQuoteError] = useState('')
-  const selectedAddons = addons.flatMap((addon) => {
+  useEffect(() => {
+    let active = true
+    void apiRequest<{ addons: BookingAddon[] }>(`/booking-addons?listingId=${encodeURIComponent(stay.id)}`, token).then((result) => { if (active) setAvailableAddons(result.addons) }).catch(() => { if (active) setAvailableAddons(addons) })
+    return () => { active = false }
+  }, [stay.id, token])
+  const selectedAddons = availableAddons.flatMap((addon) => {
     const quantity = selectedAddonQuantities[addon.id]
     return quantity ? [{ ...addon, quantity }] : []
   })
@@ -1218,7 +1224,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
   const serviceFee = quote ? quote.totals.serviceFeeCents / 100 : Math.round(subtotal * 0.12)
   const addonsTotal = selectedAddons.reduce((total, addon) => total + addon.price * addon.quantity, 0)
   const groupedAddons = addonCategories
-    .map((category) => ({ category, items: addons.filter((addon) => addon.category === category) }))
+    .map((category) => ({ category, items: availableAddons.filter((addon) => addon.category === category) }))
     .filter((group) => group.items.length > 0)
   const toggleAddon = (addonId: string, selected: boolean) => {
     setSelectedAddonQuantities((current) => {
@@ -1247,7 +1253,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
       <p id="booking-date-help" className="form-note">Sélectionnez vos dates dans le calendrier de disponibilités.</p>
       {blockedRanges.length > 0 && <p className="form-note booking-availability-note">Les journées dorées sont déjà réservées. Le jour de départ reste disponible pour une nouvelle arrivée.</p>}
       <label>Voyageurs<select value={guestCount} onChange={(event) => setGuestCount(Number(event.target.value))}>{[1, 2, 3, 4, 5, 6, 7, 8].map((count) => <option key={count} value={count}>{count} voyageur{count > 1 ? 's' : ''}</option>)}</select></label>
-      {addons.length > 0 && <fieldset className="addon-section">
+      {availableAddons.length > 0 && <fieldset className="addon-section">
         <legend>Personnalisez votre séjour</legend>
         <p>Choisissez vos options. Les horaires anticipés et tardifs restent soumis à disponibilité.</p>
         <div className="addon-categories">

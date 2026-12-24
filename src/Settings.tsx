@@ -1,3 +1,4 @@
+import ListingTypesSettings from './ListingTypesSettings'
 import { useEffect, useState } from 'react'
 import { ArrowRight, Database, Home, RefreshCw, Users } from 'lucide-react'
 import { apiRequest } from './api'
@@ -57,6 +58,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
       {page === 'payouts' && <Payouts token={token} />}
       {page === 'pricing' && <PricingSettings token={token} />}
       {page === 'tax' && <TaxRules token={token} rules={taxRules} onSaved={load} />}
+      {page === 'listings' && <ListingTypesSettings token={token} />}
       {(page === 'admin' || page === 'listings') && <>
       <div className="settings-heading"><div><p className="settings-kicker">ADMINISTRATION DU PROJET</p><h1>{page === 'admin' ? 'Administration' : 'Logements'}</h1><p>{page === 'admin' ? 'Gérez les utilisateurs de votre projet.' : 'Consultez les logements, leurs hôtes et leur statut.'}</p></div><button className="settings-refresh" onClick={() => void load()} disabled={loading}><RefreshCw size={16} /> Actualiser</button></div>
       {error && <p className="wizard-error" role="alert">{error}</p>}
