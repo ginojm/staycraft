@@ -1257,7 +1257,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
         <legend>Personnalisez votre séjour</legend>
         <p>Choisissez vos options. Les horaires anticipés et tardifs restent soumis à disponibilité.</p>
         <div className="addon-categories">
-          {groupedAddons.map(({ category, items }, index) => <details className="addon-category" key={category} open={index === 0}>
+          {groupedAddons.map(({ category, items }) => <details className="addon-category" key={category}>
             <summary><span>{category}</span><small>{items.length} option{items.length > 1 ? 's' : ''}</small></summary>
             <div className="addon-list">
               {items.map((addon) => {
