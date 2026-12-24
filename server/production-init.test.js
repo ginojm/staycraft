@@ -5,6 +5,7 @@ import { spawn, spawnSync } from 'node:child_process'
 import { once } from 'node:events'
 import pg from 'pg'
 import { expectedMigrationNames } from './migration-manifest.js'
+import { initializeProduction, isInitialPricingPlatformSettings } from './production-init.js'
 
 test('production initialization is isolated, conservative and idempotent', { skip: !process.env.TEST_DATABASE_URL }, async () => {
   const admin = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL })
@@ -24,7 +25,6 @@ test('production initialization is isolated, conservative and idempotent', { ski
     const db = new pg.Client({ connectionString: url.href })
     await db.connect()
     try {
-      const { initializeProduction } = await import('./production-init.js')
       const lastMigration = expectedMigrationNames().at(-1)
       const previous = process.env.APP_ENV
       const previousDbName = process.env.PRODUCTION_DATABASE_NAME
@@ -45,6 +45,12 @@ test('production initialization is isolated, conservative and idempotent', { ski
         await db.query('ALTER TABLE scheduled_messages DROP COLUMN send_time')
         await assert.rejects(initializeProduction(db, true), /Production schema incompatible/)
         await db.query('ALTER TABLE scheduled_messages ADD COLUMN send_time time')
+        const initialPricing = (await db.query('SELECT * FROM pricing_platform_settings WHERE id=true')).rows[0]
+        assert.equal(isInitialPricingPlatformSettings(initialPricing), true)
+        assert.equal((await initializeProduction(db)).simulated, true)
+        await db.query('UPDATE pricing_platform_settings SET enabled=true')
+        await assert.rejects(initializeProduction(db), /Unexpected pricing platform configuration/)
+        await db.query('UPDATE pricing_platform_settings SET enabled=false, commission_model=$1, traveler_rate_bps=0, host_rate_bps=0, traveler_min_cents=NULL, traveler_max_cents=NULL, vat_rate_bps=0, legacy_service_fee_bps=1200, commission_bases=$2::jsonb, updated_by=NULL', ['traveler_only', JSON.stringify({ lodging: true, addons: true, cleaning: false, linen: false, touristTax: false, deposit: false })])
         const beforeBoot = spawnSync(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, encoding: 'utf8', timeout: 20000 })
         assert.equal(beforeBoot.status, 1, JSON.stringify({ error: beforeBoot.error?.message, signal: beforeBoot.signal, stdout: beforeBoot.stdout, stderr: beforeBoot.stderr }))
         assert.match(beforeBoot.stderr, /initialization is required/)

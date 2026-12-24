@@ -7,6 +7,18 @@ const listingIds = Array.from({ length: 12 }, (_, i) => `20000000-0000-4000-8000
 const addonIds = Array.from({ length: 4 }, (_, i) => `30000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`)
 const emails = ['camille','mathieu','louise','antoine','nina','elodie','theo','maelle','baptiste','sarah','manon','hugo'].map((name) => `seed-${name}@foyaltoloman.invalid`)
 
+const initialPricingBases = Object.freeze({ lodging: true, addons: true, cleaning: false, linen: false, touristTax: false, deposit: false })
+
+export function isInitialPricingPlatformSettings(row) {
+  if (!row || row.id !== true || row.enabled !== false || row.commission_model !== 'traveler_only' ||
+      Number(row.traveler_rate_bps) !== 0 || Number(row.host_rate_bps) !== 0 || row.traveler_min_cents !== null ||
+      row.traveler_max_cents !== null || Number(row.vat_rate_bps) !== 0 || Number(row.legacy_service_fee_bps) !== 1200 ||
+      row.updated_by !== null) return false
+  const bases = row.commission_bases
+  return bases && Object.keys(initialPricingBases).length === Object.keys(bases).length &&
+    Object.entries(initialPricingBases).every(([key, value]) => bases[key] === value)
+}
+
 export async function initializeProduction(client, apply = false) {
   if (process.env.APP_ENV !== 'production') throw new Error('Production initialization requires APP_ENV=production')
   await client.query('BEGIN')
@@ -29,7 +41,8 @@ export async function initializeProduction(client, apply = false) {
         AND table_name='listings' AND column_name='calendar_timezone') AS calendar_timezone,
       EXISTS (SELECT 1 FROM information_schema.columns WHERE table_schema=current_schema()
         AND table_name='scheduled_messages' AND column_name='send_time'
-        AND data_type='time without time zone' AND is_nullable='YES' AND column_default IS NULL) AS scheduled_send_time`)
+        AND data_type='time without time zone' AND is_nullable='YES' AND column_default IS NULL) AS scheduled_send_time,
+      to_regclass('pricing_platform_settings') IS NOT NULL AS pricing_platform_settings`)
     if (Object.values(schema.rows[0]).some((valid) => !valid)) throw new Error('Production schema incompatible with applied migrations')
     await client.query('CREATE TABLE IF NOT EXISTS production_initialization (id boolean PRIMARY KEY DEFAULT true CHECK (id), initialized_at timestamptz NOT NULL DEFAULT now())')
     const marked = await client.query('SELECT 1 FROM production_initialization WHERE id=true')
@@ -45,7 +58,13 @@ export async function initializeProduction(client, apply = false) {
       listings.rows.some((row, i) => row.id !== listingIds[i] || row.host_id !== userIds[i] || row.status !== (i < 3 ? 'published' : 'archived'))) {
       throw new Error('Unexpected users or listings: refusing production cleanup')
     }
-    const tables = await client.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT IN ('schema_migrations','production_initialization','scheduled_message_runs','scheduled_message_worker_state','users','listings','listing_amenities','booking_addons')")
+    const pricingSettings = await client.query(`SELECT id, enabled, commission_model, traveler_rate_bps, host_rate_bps,
+      traveler_min_cents, traveler_max_cents, vat_rate_bps, commission_bases, legacy_service_fee_bps, updated_by
+      FROM pricing_platform_settings WHERE id=true`)
+    if (pricingSettings.rowCount !== 1 || !isInitialPricingPlatformSettings(pricingSettings.rows[0])) {
+      throw new Error('Unexpected pricing platform configuration: refusing production cleanup')
+    }
+    const tables = await client.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT IN ('schema_migrations','production_initialization','scheduled_message_runs','scheduled_message_worker_state','users','listings','listing_amenities','booking_addons','pricing_platform_settings')")
     for (const { tablename } of tables.rows) {
       const { rows } = await client.query(`SELECT count(*)::int AS count FROM "${tablename.replaceAll('"', '""')}"`)
       if (rows[0].count !== 0) throw new Error(`Unexpected business data in ${tablename}: refusing production cleanup`)

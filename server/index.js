@@ -21,6 +21,8 @@ import { sendBookingConfirmation, sendEmailVerification } from './mail.js'
 import { createVerificationToken, hashVerificationToken, verificationResendCooldownSeconds, verificationTtlHours } from './email-verification.js'
 import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStripeEventAllowed, calendarSync } from './config.js'
 import { copyableListingFields, copyListingData, slugifyListingTitle } from './host-listing.js'
+import { calculatePricingQuote, persistPricingSnapshot, recordPricingTransactions } from './pricing-engine.js'
+import { registerPricingAdminRoutes } from './pricing-admin-routes.js'
 
 const app = express()
 export { app }
@@ -146,7 +148,8 @@ export async function completeStripeCheckout(session, dependencies = {}) {
       if (!draft) throw new Error(`Stripe payment ${session.id} has no checkout draft`)
       if (draft.stripe_session_id !== session.id) throw new Error(`Stripe checkout draft/session mismatch for ${session.id}`)
       const data = draft.payload
-      if (session.amount_total !== Math.round(data.total * 100) || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
+      const expectedDraftTotal = data.pricing?.totals?.travelerTotalCents ?? Math.round(data.total * 100)
+      if (session.amount_total !== expectedDraftTotal || session.currency !== 'eur') throw new Error(`Stripe amount mismatch for draft ${draftId}`)
       reservationId = draft.reservation_id
       if (!reservationId) {
         const status = await availability(client, data.listingId, data.checkIn, data.checkOut)
@@ -158,16 +161,17 @@ export async function completeStripeCheckout(session, dependencies = {}) {
         const result = await client.query(
           `INSERT INTO reservations (listing_id, guest_id, check_in, check_out, guests, price_per_night, service_fee, cleaning_fee, total_amount, status)
            VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'confirmed') RETURNING id`,
-          [data.listingId, draft.guest_id, data.checkIn, data.checkOut, data.guests, data.price, data.serviceFee, data.cleaningFee, data.total],
+          [data.listingId, draft.guest_id, data.checkIn, data.checkOut, data.guests, data.pricing ? Number(data.pricing.nightlyBreakdown[0]?.cents || 0) / 100 : data.price, data.pricing ? Number(data.pricing.totals.serviceFeeCents) / 100 : data.serviceFee, data.pricing ? Number(data.pricing.totals.cleaningCents) / 100 : data.cleaningFee, data.pricing ? Number(data.pricing.totals.travelerTotalCents) / 100 : data.total],
         )
         reservationId = result.rows[0].id
-        for (const addon of data.addons) {
+        for (const addon of (data.pricing?.addons || data.addons)) {
           await client.query(
             `INSERT INTO reservation_addons (reservation_id, addon_id, code_snapshot, name_snapshot, unit_price, quantity, line_total, billing_unit_snapshot)
              VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
-            [reservationId, addon.id, addon.code, addon.name, addon.price, addon.quantity, Math.round(addon.price * 100) * addon.quantity / 100, addon.price_unit],
+            [reservationId, addon.id, addon.code, addon.name, addon.unitCents !== undefined ? Number(addon.unitCents) / 100 : addon.price, addon.quantity, addon.lineTotalCents !== undefined ? Number(addon.lineTotalCents) / 100 : Math.round(addon.price * 100) * addon.quantity / 100, addon.priceUnit || addon.price_unit],
           )
         }
+        if (data.pricing) await persistPricingSnapshot(client, reservationId, data.pricing)
         await client.query('UPDATE checkout_drafts SET reservation_id = $2 WHERE id = $1', [draftId, reservationId])
       }
     }
@@ -259,6 +263,13 @@ export async function completeStripeCheckout(session, dependencies = {}) {
       [reservationId, Number(reservation.total_amount), session.id, `stripe:${session.id}`, JSON.stringify({ checkoutSessionId: session.id })],
     )
     if (!paymentRows.length) throw new Error(`Stripe payment transaction mismatch for ${session.id}`)
+    const snapshotResult = await client.query('SELECT input, nightly_breakdown, gross_lodging_cents, discounts_cents, addons_cents, cleaning_cents, linen_cents, service_fee_cents, tourist_tax_cents, host_commission_cents, traveler_total_cents, host_net_cents, tax_rule_id FROM reservation_pricing_snapshots WHERE reservation_id = $1', [reservation.id])
+    if (snapshotResult.rows[0]) {
+      const snapshot = snapshotResult.rows[0]
+      await recordPricingTransactions(client, reservation.id, { currency: 'EUR', input: snapshot.input, nightlyBreakdown: snapshot.nightly_breakdown, taxRuleId: snapshot.tax_rule_id, totals: {
+        grossLodgingCents: Number(snapshot.gross_lodging_cents), discountsCents: Number(snapshot.discounts_cents), addonsCents: Number(snapshot.addons_cents), cleaningCents: Number(snapshot.cleaning_cents), linenCents: Number(snapshot.linen_cents), serviceFeeCents: Number(snapshot.service_fee_cents), touristTaxCents: Number(snapshot.tourist_tax_cents), hostCommissionCents: Number(snapshot.host_commission_cents), travelerTotalCents: Number(snapshot.traveler_total_cents), hostNetCents: Number(snapshot.host_net_cents),
+      } }, session.id)
+    }
     emailData = {
       to: reservation.email,
       guestName: reservation.guest_name,
@@ -820,7 +831,7 @@ app.get('/api/listings', validate(listingFiltersSchema, 'query'), asyncRoute(asy
      `${listingSelect} WHERE ${conditions.join(' AND ')} GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`,
     params,
   )
-  res.json({ listings: rows.map(listingFromRow) })
+  res.json({ listings: rows.map((row) => ({ ...listingFromRow(row), status: row.status })) })
 }))
 
 app.get('/api/listings/:listingId/availability', validateUuidParam('listingId'), asyncRoute(async (req, res) => {
@@ -829,8 +840,31 @@ app.get('/api/listings/:listingId/availability', validateUuidParam('listingId'),
     (last_success_at IS NULL OR last_success_at < now() - ($2::integer * interval '1 minute')) LIMIT 1`, [req.params.listingId, calendarSync.staleAfterMinutes])).rowCount > 0 })
 }))
 
+const listingTypesQuery = `WITH existing AS (
+  SELECT unnest(ARRAY['Cabane','Bord de mer','Montagne','Villa','Ville','Nature']) AS name
+  UNION SELECT category FROM listings WHERE category IS NOT NULL AND btrim(category) <> ''
+  UNION SELECT name FROM listing_types
+) SELECT e.name, COALESCE(t.active, true) AS active FROM existing e
+  LEFT JOIN listing_types t ON t.name=e.name ORDER BY e.name`;
+app.get('/api/listing-types', asyncRoute(async (_req, res) => {
+  const { rows } = await pool.query(listingTypesQuery)
+  res.json({ types: rows.filter((type) => type.active) })
+}))
+app.get('/api/admin/listing-types', requireAuth, (req, res, next) => requireSuperhost(req, res, next), asyncRoute(async (_req, res) => {
+  res.json({ types: (await pool.query(listingTypesQuery)).rows })
+}))
+app.put('/api/admin/listing-types', requireAuth, (req, res, next) => requireSuperhost(req, res, next), validate(z.object({ name: z.string().trim().min(1).max(80), active: z.boolean() })), asyncRoute(async (req, res) => {
+  const { rows } = await pool.query(`INSERT INTO listing_types (name, active) VALUES ($1, $2)
+    ON CONFLICT (lower(name)) DO UPDATE SET active=EXCLUDED.active, updated_at=now() RETURNING name, active`, [req.body.name, req.body.active])
+  res.json({ type: rows[0] })
+}))
+
 const createListingSchema = z.object({
-  cleaningFee: z.number().min(0).max(100000).multipleOf(0.01).optional(),
+  cleaningFee: z.coerce.number().min(0).max(100000).multipleOf(0.01).optional(),
+  linenFee: z.coerce.number().min(0).max(100000).multipleOf(0.01).optional(),
+  serviceFee: z.coerce.number().min(0).max(100000).multipleOf(0.01).optional(),
+  additionalServices: z.array(z.object({ code: z.string().trim().min(1).max(50), name: z.string().trim().min(1).max(120), amountCents: z.number().int().min(0), billingUnit: z.enum(['stay', 'night', 'guest', 'guest_night']), mandatory: z.boolean(), commissionable: z.boolean() })).max(30).default([]),
+  selectedCatalogAddonIds: z.array(z.string().uuid()).max(500).optional(),
   address: z.string().trim().max(500).optional(),
   wifiNetwork: z.string().max(128).optional(),
   wifiPassword: z.string().max(256).optional(),
@@ -843,7 +877,24 @@ const createListingSchema = z.object({
   amenities: z.array(z.string().trim().min(1).max(80)).max(50).default([]),
 })
 
-const draftPayloadSchema = createListingSchema.partial()
+const draftMoney = z.union([z.literal(''), z.coerce.number().min(0).max(100000).multipleOf(0.01)])
+const draftPayloadSchema = z.object({
+  title: z.string().trim().max(120).optional(),
+  description: z.string().trim().max(5000).optional(),
+  location: z.string().trim().max(180).optional(),
+  price: z.union([z.literal(''), z.coerce.number().positive().max(100000)]).optional(),
+  category: z.string().trim().max(80).optional(),
+  image: z.string().trim().max(2048).optional(),
+  cleaningFee: draftMoney.optional(),
+  linenFee: draftMoney.optional(),
+  serviceFee: draftMoney.optional(),
+  additionalServices: createListingSchema.shape.additionalServices.optional(),
+  selectedCatalogAddonIds: createListingSchema.shape.selectedCatalogAddonIds,
+  address: z.string().max(500).optional(),
+  wifiNetwork: z.string().max(128).optional(),
+  wifiPassword: z.string().max(256).optional(),
+  amenities: createListingSchema.shape.amenities.optional(),
+})
 const draftPatchSchema = z.object({
   payload: draftPayloadSchema.optional(),
   step: z.coerce.number().int().min(0).max(10).optional(),
@@ -859,6 +910,44 @@ app.get('/api/host/listings', requireAuth, asyncRoute(async (req, res) => {
   const privileged = await hostCanManageListings(req.userId)
   const { rows } = await pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id=$2::uuid) GROUP BY l.id,u.full_name,u.avatar_url ORDER BY l.updated_at DESC`, [privileged, req.userId])
   res.json({ listings: rows.map(listingFromRow) })
+}))
+
+app.get('/api/host/listings/:listingId', requireAuth, validateUuidParam('listingId'), asyncRoute(async (req, res) => {
+  const { rows } = await pool.query(`${listingSelect} WHERE l.id=$1 AND l.host_id=$2 AND l.status <> 'archived' GROUP BY l.id,u.full_name,u.avatar_url`, [req.params.listingId, req.userId])
+  if (!rows[0]) return res.status(404).json({ error: 'Annonce introuvable ou non autorisée.' })
+  const row = rows[0]
+  res.json({ listing: { ...listingFromRow(row), status: row.status, address: row.address || '', wifiNetwork: row.wifi_network || '', wifiPassword: row.wifi_password || '' } })
+}))
+
+app.patch('/api/host/listings/:listingId', requireAuth, validateUuidParam('listingId'), validate(z.object({
+  title: z.string().trim().min(3).max(120).optional(), description: z.string().trim().min(10).max(5000).optional(),
+  location: z.string().trim().min(2).max(180).optional(), category: z.string().trim().min(1).max(80).optional(),
+  image: z.string().trim().url().max(2048).optional(), price: z.coerce.number().positive().max(100000).optional(),
+  cleaningFee: z.coerce.number().min(0).max(100000).multipleOf(0.01).optional(),
+  linenFee: z.coerce.number().min(0).max(100000).multipleOf(0.01).optional(),
+  serviceFee: z.coerce.number().min(0).max(100000).multipleOf(0.01).optional(),
+  address: z.string().max(500).optional(), wifiNetwork: z.string().max(128).optional(), wifiPassword: z.string().max(256).optional(),
+  amenities: z.array(z.string().trim().min(1).max(80)).max(50).optional(),
+})), asyncRoute(async (req, res) => {
+  const data = req.body
+  const location = data.location?.split(',').map((part) => part.trim())
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const result = await client.query(`UPDATE listings SET title=COALESCE($2,title), description=COALESCE($3,description), city=COALESCE($4,city), country=COALESCE($5,country), category=COALESCE($6,category), cover_image_url=COALESCE($7,cover_image_url), price_per_night=COALESCE($8,price_per_night), address=COALESCE($9,address), wifi_network=COALESCE($10,wifi_network), wifi_password=COALESCE($11,wifi_password), cleaning_fee=COALESCE($12,cleaning_fee), updated_at=now() WHERE id=$1 AND host_id=$13 AND status <> 'archived' RETURNING id`, [req.params.listingId, data.title ?? null, data.description ?? null, location?.[0] ?? null, location?.at(-1) ?? null, data.category ?? null, data.image ?? null, data.price ?? null, data.address ?? null, data.wifiNetwork ?? null, data.wifiPassword ?? null, data.cleaningFee ?? null, req.userId])
+    if (!result.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Annonce introuvable ou non autorisée.' }) }
+    if (data.amenities) {
+      await client.query('DELETE FROM listing_amenities WHERE listing_id=$1', [req.params.listingId])
+      await client.query('INSERT INTO listing_amenities (listing_id,amenity) SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING', [req.params.listingId, data.amenities])
+    }
+    for (const [field, code, label] of [['linenFee', 'linen', 'Frais de linge'], ['serviceFee', 'service', 'Frais de service']]) {
+      if (data[field] === undefined) continue
+      const cents = Math.round(Number(data[field]) * 100)
+      await client.query(`INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable,active) VALUES ($1,$2,$3,$4,'stay',true,false,$4 > 0) ON CONFLICT (listing_id,code) DO UPDATE SET amount_cents=EXCLUDED.amount_cents,active=EXCLUDED.active,updated_at=now()`, [req.params.listingId, code, label, cents])
+    }
+    await client.query('COMMIT')
+    res.json({ updated: true })
+  } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
 }))
 
 app.get('/api/host/drafts', requireAuth, asyncRoute(async (req, res) => {
@@ -922,6 +1011,11 @@ app.post('/api/host/drafts/:draftId/publish', requireAuth, validateUuidParam('dr
     const inserted = await client.query(`INSERT INTO listings (host_id,slug,title,description,city,region,country,category,price_per_night,cover_image_url,address,wifi_network,wifi_password,cleaning_fee,status)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'published') RETURNING id`, [req.userId, slug, data.title, data.description, city, region, country, data.category, data.price, data.image, data.address ?? '', data.wifiNetwork ?? '', data.wifiPassword ?? '', data.cleaningFee ?? 35])
     if (data.amenities.length) await client.query('INSERT INTO listing_amenities (listing_id,amenity) SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING', [inserted.rows[0].id, data.amenities])
+    if (Number(data.linenFee || 0) > 0) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [inserted.rows[0].id, 'linen', 'Frais de linge', Math.round(Number(data.linenFee) * 100), 'stay', true, false])
+    if (Number(data.serviceFee || 0) > 0) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [inserted.rows[0].id, 'service', 'Frais de service', Math.round(Number(data.serviceFee) * 100), 'stay', true, false])
+    for (const service of data.additionalServices) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [inserted.rows[0].id, service.code, service.name, service.amountCents, service.billingUnit, service.mandatory, service.commissionable])
+    if (data.selectedCatalogAddonIds !== undefined) await client.query(`INSERT INTO listing_booking_addons (listing_id, addon_id, enabled)
+      SELECT $1, id, id = ANY($2::uuid[]) FROM booking_addons WHERE active = true`, [inserted.rows[0].id, data.selectedCatalogAddonIds])
     await client.query('DELETE FROM host_listing_drafts WHERE id=$1', [req.params.draftId])
     await client.query('COMMIT')
     const listing = await pool.query(`${listingSelect} WHERE l.id=$1 GROUP BY l.id,u.full_name,u.avatar_url`, [inserted.rows[0].id])
@@ -949,6 +1043,9 @@ app.post('/api/listings', requireAuth, validate(createListingSchema), asyncRoute
         [listingId, amenities],
       )
     }
+    if (Number(req.body.linenFee || 0) > 0) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [listingId, 'linen', 'Frais de linge', Math.round(Number(req.body.linenFee) * 100), 'stay', true, false])
+    if (Number(req.body.serviceFee || 0) > 0) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [listingId, 'service', 'Frais de service', Math.round(Number(req.body.serviceFee) * 100), 'stay', true, false])
+    for (const service of req.body.additionalServices) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [listingId, service.code, service.name, service.amountCents, service.billingUnit, service.mandatory, service.commissionable])
     await client.query('COMMIT')
     const listing = await pool.query(
       `${listingSelect} WHERE l.id = $1 GROUP BY l.id, u.full_name, u.avatar_url`,
@@ -973,6 +1070,52 @@ const requireSuperhost = asyncRoute(async (req, res, next) => {
   if (!result.rowCount) return res.status(403).json({ error: 'Cette fonction est réservée au superhôte.' })
   next()
 })
+
+const pricingSettingsSchema = z.object({
+  enabled: z.boolean().optional(),
+  commissionModel: z.enum(['traveler_only', 'shared', 'host_only']).optional(),
+  travelerRateBps: z.number().int().min(0).max(10000).optional(),
+  hostRateBps: z.number().int().min(0).max(10000).optional(),
+  travelerMinCents: z.number().int().min(0).nullable().optional(),
+  travelerMaxCents: z.number().int().min(0).nullable().optional(),
+  vatRateBps: z.number().int().min(0).max(10000).optional(),
+  commissionBases: z.object({ lodging: z.boolean(), addons: z.boolean(), cleaning: z.boolean(), linen: z.boolean(), touristTax: z.literal(false), deposit: z.literal(false) }).optional(),
+}).strict()
+
+app.get('/api/admin/pricing/settings', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
+  const { rows } = await pool.query('SELECT * FROM pricing_platform_settings WHERE id = true')
+  res.json({ settings: rows[0] || null })
+}))
+
+app.patch('/api/admin/pricing/settings', requireAuth, requireSuperhost, validate(pricingSettingsSchema), asyncRoute(async (req, res) => {
+  const fields = {
+    enabled: req.body.enabled,
+    commission_model: req.body.commissionModel,
+    traveler_rate_bps: req.body.travelerRateBps,
+    host_rate_bps: req.body.hostRateBps,
+    traveler_min_cents: req.body.travelerMinCents,
+    traveler_max_cents: req.body.travelerMaxCents,
+    vat_rate_bps: req.body.vatRateBps,
+    commission_bases: req.body.commissionBases ? JSON.stringify(req.body.commissionBases) : undefined,
+  }
+  const updates = Object.entries(fields).filter(([, value]) => value !== undefined)
+  if (!updates.length) return res.status(400).json({ error: 'Aucun paramètre tarifaire à modifier.' })
+  const values = [req.userId]
+  const clauses = updates.map(([column, value], index) => { values.push(value); return `${column} = $${index + 2}${column === 'commission_bases' ? '::jsonb' : ''}` })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const before = await client.query('SELECT row_to_json(p) AS state FROM pricing_platform_settings p WHERE id = true FOR UPDATE')
+    const { rows } = await client.query(`UPDATE pricing_platform_settings SET ${clauses.join(', ')}, updated_by = $1, updated_at = now() WHERE id = true RETURNING *`, values)
+    if (!rows[0]) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Configuration tarifaire introuvable.' }) }
+    await client.query(`INSERT INTO pricing_configuration_history (entity_type, changed_by, before_state, after_state) VALUES ('platform_settings', $1, $2::jsonb, $3::jsonb)`, [req.userId, JSON.stringify(before.rows[0]?.state || null), JSON.stringify(rows[0])])
+    await client.query('COMMIT')
+    res.json({ settings: rows[0] })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    throw error
+  } finally { client.release() }
+}))
 
 app.get('/api/admin/listings', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
   const { rows } = await pool.query(`${listingSelect} WHERE l.status <> 'archived' GROUP BY l.id, u.full_name, u.avatar_url ORDER BY l.created_at DESC`)
@@ -1070,6 +1213,13 @@ app.patch('/api/admin/listings/:listingId', requireAuth, requireSuperhost, valid
       await client.query('DELETE FROM listing_amenities WHERE listing_id=$1', [req.params.listingId])
       await client.query('INSERT INTO listing_amenities (listing_id, amenity) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING', [req.params.listingId, data.amenities])
     }
+    for (const [field, code, label] of [['linenFee', 'linen', 'Frais de linge'], ['serviceFee', 'service', 'Frais de service']]) {
+      if (data[field] === undefined) continue
+      const cents = Math.round(Number(data[field]) * 100)
+      await client.query(`INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable,active)
+        VALUES ($1,$2,$3,$4,'stay',true,false,$4 > 0)
+        ON CONFLICT (listing_id,code) DO UPDATE SET amount_cents=EXCLUDED.amount_cents, active=EXCLUDED.active, updated_at=now()`, [req.params.listingId, code, label, cents])
+    }
     await client.query('COMMIT')
     res.json({ updated: true })
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
@@ -1100,10 +1250,18 @@ app.delete('/api/favorites/:listingId', requireAuth, validateUuidParam('listingI
   res.status(204).end()
 }))
 
-app.get('/api/booking-addons', asyncRoute(async (_req, res) => {
+app.get('/api/booking-addons', asyncRoute(async (req, res) => {
   const { rows } = await pool.query(
-    `SELECT id, code, name, description, price, category, image_url AS "imageUrl", price_unit AS "priceUnit"
-     FROM booking_addons WHERE active = true ORDER BY category_order, sort_order, name`,
+    `SELECT ba.id, ba.code, ba.name, ba.description, ba.price, ba.category, ba.image_url AS "imageUrl", ba.price_unit AS "priceUnit"
+     FROM booking_addons ba LEFT JOIN listing_booking_addons lba ON lba.addon_id=ba.id AND lba.listing_id=$1::uuid
+     WHERE ba.active = true AND COALESCE(lba.enabled, true)
+     UNION ALL
+     SELECT id, code, name, short_description AS description, amount_cents / 100.0 AS price,
+       category, photo_url AS "imageUrl",
+       CASE billing_unit WHEN 'stay' THEN 'fixed' WHEN 'night' THEN 'per_night' WHEN 'guest' THEN 'per_guest' WHEN 'guest_night' THEN 'per_guest_night' ELSE billing_unit END AS "priceUnit"
+       FROM listing_services WHERE active = true AND mandatory = false AND ($1::uuid IS NOT NULL AND listing_id = $1::uuid)
+     ORDER BY name`,
+    [req.query.listingId || null],
   )
   res.json({
     addons: rows.map((addon) => ({ ...addon, price: Number(addon.price) })),
@@ -1176,6 +1334,12 @@ const createBookingSchema = z.object({
   message: 'Une option ne peut être sélectionnée qu’une fois.',
 })
 
+app.post('/api/pricing/quote', requireAuth, validate(createBookingSchema), asyncRoute(async (req, res) => {
+  const requestedAddons = req.body.addOns.length ? req.body.addOns : req.body.addOnIds.map((id) => ({ id, quantity: 1 }))
+  const quote = await calculatePricingQuote(pool, { ...req.body, requestedAddons })
+  res.json(quote)
+}))
+
 app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute(async (req, res) => {
   if (!enableStripePayments) return res.status(503).json({ error: 'Paiements désactivés.' })
   const { listingId, checkIn, checkOut, guests, addOns, addOnIds } = req.body
@@ -1204,9 +1368,14 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
     }
 
     const addonResult = await client.query(
-      `SELECT id, code, name, price, price_unit FROM booking_addons
-       WHERE id = ANY($1::uuid[]) AND active = true ORDER BY sort_order FOR SHARE`,
-      [requestedAddonIds],
+      `SELECT ba.id, ba.code, ba.name, ba.price, ba.price_unit FROM booking_addons ba
+       LEFT JOIN listing_booking_addons lba ON lba.addon_id=ba.id AND lba.listing_id=$2
+       WHERE ba.id = ANY($1::uuid[]) AND ba.active = true AND COALESCE(lba.enabled, true)
+       UNION ALL
+       SELECT id, code, name, amount_cents / 100.0 AS price,
+         CASE billing_unit WHEN 'stay' THEN 'fixed' WHEN 'night' THEN 'per_night' WHEN 'guest' THEN 'per_guest' WHEN 'guest_night' THEN 'per_guest_night' ELSE billing_unit END AS price_unit
+       FROM listing_services WHERE listing_id = $2 AND active = true AND mandatory = false AND id = ANY($1::uuid[])`,
+      [requestedAddonIds, listingId],
     )
     if (addonResult.rowCount !== requestedAddonIds.length) {
       await client.query('ROLLBACK')
@@ -1228,21 +1397,16 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
        WHERE listing_id = $1 AND status = 'pending' AND expires_at <= now()`,
       [listingId],
     )
-    const nights = Math.round((Date.parse(`${checkOut}T00:00:00Z`) - Date.parse(`${checkIn}T00:00:00Z`)) / 86_400_000)
-    const price = Number(listing.price_per_night)
-    const subtotal = price * nights
-    const serviceFee = Math.round(subtotal * 0.12)
-    const cleaningFee = Number(listing.cleaning_fee)
-    const addonTotalCents = selectedAddons.reduce((sum, addon) => sum + Math.round(addon.price * 100) * addon.quantity, 0)
-    const addonTotal = addonTotalCents / 100
+    const pricing = await calculatePricingQuote(client, { listingId, checkIn, checkOut, guests, requestedAddons })
     const status = await availability(client, listingId, checkIn, checkOut)
     if (!status.available) {
       await client.query('ROLLBACK')
       return res.status(409).json({ error: status.reason === 'stale' ? 'Calendrier externe obsolète : réservation temporairement suspendue.' : 'Ces dates ne sont plus disponibles.' })
     }
     if (!stripe) throw new Error('Stripe unavailable')
-    const total = subtotal + serviceFee + cleaningFee + addonTotal
-    const payload = { listingId, checkIn, checkOut, guests, price, serviceFee, cleaningFee, total, addons: selectedAddons }
+    const totalCents = pricing.totals.travelerTotalCents
+    const total = totalCents / 100
+    const payload = { listingId, checkIn, checkOut, guests, price: pricing.nightlyBreakdown[0].cents / 100, serviceFee: pricing.totals.serviceFeeCents / 100, cleaningFee: pricing.totals.cleaningCents / 100, total, addons: pricing.addons, pricing }
     const draftResult = await client.query(
       'INSERT INTO checkout_drafts (guest_id, payload) VALUES ($1, $2::jsonb) RETURNING id',
       [req.userId, JSON.stringify(payload)],
@@ -1545,6 +1709,7 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+registerPricingAdminRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerCalendarRoutes(app, requireAuth, asyncRoute)
 const calendarWorkerTimer = startCalendarWorker()
 export async function stopBackgroundTasksForTests() {
@@ -1561,7 +1726,7 @@ app.get('/{*path}', (_req, res) => res.sendFile(join(distDirectory, 'index.html'
 
 app.use((error, _req, res, _next) => {
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Corps JSON invalide.' })
-  console.error('API request failed:', { code: error.code ?? 'api_error' })
+  console.error('API request failed:', { code: error.code ?? 'api_error', message: error.message })
   res.status(500).json({ error: 'Une erreur serveur est survenue.' })
 })
 
