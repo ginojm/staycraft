@@ -184,6 +184,7 @@ export function registerScheduledMessages(app, auth, admin, route, sanitize) {
     if (!z.string().uuid().safeParse(req.params.id).success) return res.status(400).json({error:'Identifiant invalide.'})
     const {rows}=await pool.query(`SELECT a.* FROM scheduled_attachments a WHERE a.id=$1 AND (
       (a.template_id IS NOT NULL AND EXISTS(SELECT 1 FROM users WHERE id=$2 AND role = ANY($3::text[]) AND is_active AND email_verified_at IS NOT NULL)) OR
+      EXISTS(SELECT 1 FROM commercial_lease_attachments cla JOIN users lease_user ON lease_user.id=$2 WHERE cla.attachment_id=a.id AND lease_user.role = ANY($3::text[]) AND lease_user.is_active AND lease_user.email_verified_at IS NOT NULL) OR
       EXISTS(SELECT 1 FROM message_attachments ma JOIN messages m ON m.id=ma.message_id JOIN conversation_participants cp ON cp.conversation_id=m.conversation_id WHERE ma.attachment_id=a.id AND cp.user_id=$2))`,[req.params.id,req.userId,[...privilegedRoles]])
     if (!rows[0]) return res.status(404).json({error:'Fichier introuvable.'})
     res.set({'Content-Type':rows[0].mime,'Content-Disposition':`attachment; filename*=UTF-8''${encodeURIComponent(rows[0].name)}`,'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'})

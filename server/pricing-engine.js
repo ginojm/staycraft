@@ -1,3 +1,4 @@
+import { selectTouristTaxRule } from './tourist-tax.js'
 const DAY_MS = 86_400_000
 
 export const DEFAULT_COMMISSION_BASES = Object.freeze({
@@ -93,9 +94,10 @@ function getCommission(policy, platformSettings) {
   }
 }
 
-export function calculateQuote({ listing, rules = [], addons = [], services = [], commissionPolicy, platformSettings, taxRule, taxProfile, checkIn, checkOut, guests, requestedAddons = [] }) {
+export function calculateQuote({ listing, rules = [], addons = [], services = [], commissionPolicy, platformSettings, taxRule, taxRules, taxProfile, checkIn, checkOut, guests, taxableGuests = guests, requestedAddons = [] }) {
   const nights = countNights(checkIn, checkOut)
   if (!Number.isInteger(guests) || guests < 1) throw new Error('Invalid guest count')
+  if (!Number.isInteger(taxableGuests) || taxableGuests < 0 || taxableGuests > guests) throw Object.assign(new Error('Nombre de voyageurs assujettis invalide.'), { statusCode: 400 })
   const dates = datesBetween(checkIn, nights)
   const baseCents = eurosToCents(listing.price_per_night)
   const nightlyBreakdown = dates.map((date) => {
@@ -133,21 +135,27 @@ export function calculateQuote({ listing, rules = [], addons = [], services = []
 
   let touristTaxCents = 0
   let taxRuleId = null
+  const taxBreakdown = []
   if (taxProfile?.enabled) {
-    if (!taxRule) throw new Error('Tourist tax configuration is missing a validated rule')
-    taxRuleId = taxRule.id
-    const perPersonNight = taxRule.amount_cents_per_person_night !== null && taxRule.amount_cents_per_person_night !== undefined
-      ? Number(taxRule.amount_cents_per_person_night)
-      : bpsAmount(lodgingNetCents / nights, taxRule.percent_bps)
-    const capped = taxRule.cap_cents_per_person_night ? Math.min(perPersonNight, Number(taxRule.cap_cents_per_person_night)) : perPersonNight
-    touristTaxCents = capped * guests * nights
+    if (!taxRule && !taxRules) throw new Error('Tourist tax configuration is missing a validated rule')
+    for (const night of nightlyBreakdown) {
+      const rule = taxRules ? selectTouristTaxRule(taxRules, taxProfile, night.date) : taxRule
+      taxRuleId ??= rule.id
+      const netNightCents = grossLodgingCents ? Math.round(night.cents * lodgingNetCents / grossLodgingCents) : 0
+      const perPersonNight = rule.amount_cents_per_person_night != null
+        ? Number(rule.amount_cents_per_person_night)
+        : Math.round(netNightCents * Number(rule.percent_bps) / (guests * 10000))
+      const capped = rule.cap_cents_per_person_night != null ? Math.min(perPersonNight, Number(rule.cap_cents_per_person_night)) : perPersonNight
+      touristTaxCents += capped * taxableGuests
+      taxBreakdown.push({ date: night.date, ruleId: rule.id, perPersonNightCents: capped, taxableGuests, totalCents: capped * taxableGuests, sourceUrl: rule.source_url || null })
+    }
   }
   const serviceFeeCents = travelerCommissionCents + travelerCommissionVatCents
   const travelerTotalCents = lodgingNetCents + addonsCents + cleaningCents + linenCents + serviceFeeCents + touristTaxCents
   const hostNetCents = Math.max(0, lodgingNetCents + addonsCents + cleaningCents + linenCents - hostCommissionCents)
   return {
     currency: 'EUR',
-    input: { listingId: listing.id, checkIn, checkOut, guests, requestedAddons },
+    input: { listingId: listing.id, checkIn, checkOut, guests, taxableGuests, requestedAddons, taxBreakdown },
     nights,
     nightlyBreakdown,
     addons: selected,
@@ -175,18 +183,19 @@ export async function calculatePricingQuote(client, input) {
   const taxProfileResult = await client.query('SELECT * FROM listing_tax_profiles WHERE listing_id = $1', [input.listingId])
   const taxProfile = taxProfileResult.rows[0]
   let taxRule = null
+  let taxRules
   if (taxProfile?.enabled) {
     if (taxProfile.tax_rule_id) {
       const result = await client.query("SELECT * FROM tourist_tax_rules WHERE id = $1 AND status = 'validated' AND valid_from <= $2::date AND (valid_to IS NULL OR valid_to >= $2::date)", [taxProfile.tax_rule_id, input.checkIn])
       taxRule = result.rows[0]
     } else {
-      const result = await client.query("SELECT * FROM tourist_tax_rules WHERE status = 'validated' AND country_code = $1 AND COALESCE(code_insee, '') = COALESCE($2, '') AND valid_from <= $3::date AND (valid_to IS NULL OR valid_to >= $3::date) ORDER BY valid_from DESC LIMIT 1", [taxProfile.country_code, taxProfile.code_insee, input.checkIn])
-      taxRule = result.rows[0]
+      const result = await client.query("SELECT *, valid_from::text, valid_to::text FROM tourist_tax_rules WHERE status = 'validated' AND country_code = $1 AND valid_from < $3::date AND (valid_to IS NULL OR valid_to >= $2::date)", [taxProfile.country_code, input.checkIn, input.checkOut])
+      taxRules = result.rows
     }
   }
   const availableIds = new Set([...addons.rows, ...services.rows].map((row) => String(row.id)))
   if (input.requestedAddons.some((item) => !availableIds.has(String(item.id)))) throw Object.assign(new Error('Une option sélectionnée n’est plus disponible.'), { statusCode: 400 })
-  return calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxProfile, ...input })
+  return calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxRules, taxProfile, ...input })
 }
 
 export async function persistPricingSnapshot(client, reservationId, quote) {

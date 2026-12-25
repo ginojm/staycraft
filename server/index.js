@@ -23,6 +23,9 @@ import { stripeMode, enableStripePayments, trustedProxy, privilegedRoles, isStri
 import { copyableListingFields, copyListingData, slugifyListingTitle } from './host-listing.js'
 import { calculatePricingQuote, persistPricingSnapshot, recordPricingTransactions } from './pricing-engine.js'
 import { registerPricingAdminRoutes } from './pricing-admin-routes.js'
+import { registerBillingRoutes } from './billing.js'
+import { completeStripeSetup, registerAccountPaymentRoutes } from './account-payments.js'
+import { registerAccountTaxRoutes } from './account-taxes.js'
 
 const app = express()
 export { app }
@@ -362,7 +365,9 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     })
   }
 
-  if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
+  if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') && event.data.object.mode === 'setup') {
+    await completeStripeSetup(event.data.object, { stripe, pool })
+  } else if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
     await completeStripeCheckout(event.data.object)
   } else if (event.type === 'checkout.session.expired') {
     const reservationId = event.data.object.metadata?.reservationId
@@ -378,6 +383,7 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
 }))
 
 app.use('/api/admin/scheduled-messages', express.json({ limit: '15mb' }))
+app.use('/api/admin/billing', express.json({ limit: '15mb' }))
 app.use(express.json({ limit: '512kb' }))
 
 const loginLimiter = rateLimit({
@@ -416,6 +422,15 @@ const safeUser = ({ id, full_name, first_name, last_name, email, avatar_url, add
   emailVerified: Boolean(email_verified_at),
 })
 const tokenFor = (user) => jwt.sign({ sub: user.id }, jwtSecret, { expiresIn: '7d', issuer: 'foyaltoloman-api' })
+
+const ensureHostRoleForExistingListings = async (user) => {
+  if (!user || user.role !== 'user') return user
+  const { rows } = await pool.query(`UPDATE users u SET role='host', updated_at=now()
+    WHERE u.id=$1 AND u.role='user'
+      AND EXISTS (SELECT 1 FROM listings l WHERE l.host_id=u.id AND l.status <> 'archived')
+    RETURNING u.id, u.full_name, u.first_name, u.last_name, u.email, u.avatar_url, u.address, u.phone, u.is_active, u.role, u.email_verified_at`, [user.id])
+  return rows[0] || user
+}
 
 async function issueVerificationToken(client, user) {
   const { token, tokenHash } = createVerificationToken()
@@ -591,13 +606,15 @@ app.post('/api/auth/login', loginLimiter, validate(loginSchema), asyncRoute(asyn
   const passwordMatches = user?.password_hash ? await bcrypt.compare(password, user.password_hash) : false
   if (!passwordMatches) return res.status(401).json({ error: 'Adresse e-mail ou mot de passe incorrect.' })
   if (!user.is_active) return res.status(403).json({ error: 'Ce compte est désactivé.' })
-  res.json({ user: safeUser(user), token: tokenFor(user) })
+  const normalizedUser = await ensureHostRoleForExistingListings(user)
+  res.json({ user: safeUser(normalizedUser), token: tokenFor(normalizedUser) })
 }))
 
 app.get('/api/auth/me', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query('SELECT id, full_name, first_name, last_name, email, avatar_url, address, phone, is_active, role, email_verified_at FROM users WHERE id = $1', [req.userId])
   if (!rows[0]) return res.status(401).json({ error: 'Compte introuvable.' })
-  res.json({ user: safeUser(rows[0]) })
+  const normalizedUser = await ensureHostRoleForExistingListings(rows[0])
+  res.json({ user: safeUser(normalizedUser) })
 }))
 
 const verificationSchema = z.object({ token: z.string().min(40).max(128) })
@@ -909,7 +926,7 @@ async function hostCanManageListings(userId) {
 app.get('/api/host/listings', requireAuth, asyncRoute(async (req, res) => {
   const privileged = await hostCanManageListings(req.userId)
   const { rows } = await pool.query(`${listingSelect} WHERE l.status <> 'archived' AND ($1::boolean OR l.host_id=$2::uuid) GROUP BY l.id,u.full_name,u.avatar_url ORDER BY l.updated_at DESC`, [privileged, req.userId])
-  res.json({ listings: rows.map(listingFromRow) })
+  res.json({ listings: rows.map((row) => ({ ...listingFromRow(row), status: row.status, address: row.address || '', wifiNetwork: row.wifi_network || '', wifiPassword: row.wifi_password || '' })) })
 }))
 
 app.get('/api/host/listings/:listingId', requireAuth, validateUuidParam('listingId'), asyncRoute(async (req, res) => {
@@ -948,6 +965,12 @@ app.patch('/api/host/listings/:listingId', requireAuth, validateUuidParam('listi
     await client.query('COMMIT')
     res.json({ updated: true })
   } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+}))
+
+app.delete('/api/host/listings/:listingId', requireAuth, validateUuidParam('listingId'), asyncRoute(async (req, res) => {
+  const result = await pool.query("UPDATE listings SET status='archived', updated_at=now() WHERE id=$1 AND host_id=$2 AND status <> 'archived' RETURNING id", [req.params.listingId, req.userId])
+  if (!result.rowCount) return res.status(404).json({ error: 'Annonce introuvable ou non autorisée.' })
+  res.status(204).end()
 }))
 
 app.get('/api/host/drafts', requireAuth, asyncRoute(async (req, res) => {
@@ -1009,7 +1032,8 @@ app.post('/api/host/drafts/:draftId/publish', requireAuth, validateUuidParam('dr
       slug = `${baseSlug}-${suffix}`
     }
     const inserted = await client.query(`INSERT INTO listings (host_id,slug,title,description,city,region,country,category,price_per_night,cover_image_url,address,wifi_network,wifi_password,cleaning_fee,status)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'published') RETURNING id`, [req.userId, slug, data.title, data.description, city, region, country, data.category, data.price, data.image, data.address ?? '', data.wifiNetwork ?? '', data.wifiPassword ?? '', data.cleaningFee ?? 35])
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,'draft') RETURNING id`, [req.userId, slug, data.title, data.description, city, region, country, data.category, data.price, data.image, data.address ?? '', data.wifiNetwork ?? '', data.wifiPassword ?? '', data.cleaningFee ?? 35])
+    await client.query("UPDATE users SET role='host', updated_at=now() WHERE id=$1 AND role='user'", [req.userId])
     if (data.amenities.length) await client.query('INSERT INTO listing_amenities (listing_id,amenity) SELECT $1,unnest($2::text[]) ON CONFLICT DO NOTHING', [inserted.rows[0].id, data.amenities])
     if (Number(data.linenFee || 0) > 0) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [inserted.rows[0].id, 'linen', 'Frais de linge', Math.round(Number(data.linenFee) * 100), 'stay', true, false])
     if (Number(data.serviceFee || 0) > 0) await client.query('INSERT INTO listing_services (listing_id,code,name,amount_cents,billing_unit,mandatory,commissionable) VALUES ($1,$2,$3,$4,$5,$6,$7)', [inserted.rows[0].id, 'service', 'Frais de service', Math.round(Number(data.serviceFee) * 100), 'stay', true, false])
@@ -1032,11 +1056,12 @@ app.post('/api/listings', requireAuth, validate(createListingSchema), asyncRoute
   try {
     await client.query('BEGIN')
     const { rows } = await client.query(
-      `INSERT INTO listings (host_id, title, description, city, region, country, category, price_per_night, cover_image_url, address, wifi_network, wifi_password, cleaning_fee)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) RETURNING id`,
+      `INSERT INTO listings (host_id, title, description, city, region, country, category, price_per_night, cover_image_url, address, wifi_network, wifi_password, cleaning_fee, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, 'draft') RETURNING id`,
       [req.userId, title, description, city, region, country, category, price, image, req.body.address ?? '', req.body.wifiNetwork ?? '', req.body.wifiPassword ?? '', req.body.cleaningFee ?? 35],
     )
     const listingId = rows[0].id
+    await client.query("UPDATE users SET role='host', updated_at=now() WHERE id=$1 AND role='user'", [req.userId])
     if (amenities.length) {
       await client.query(
         'INSERT INTO listing_amenities (listing_id, amenity) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING',
@@ -1160,9 +1185,9 @@ app.get(['/api/admin/calendars', '/api/calendars'], requireAuth, asyncRoute(asyn
 
 app.get('/api/admin/hosts', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
   const { rows } = await pool.query(
-    'SELECT id, full_name, email FROM users ORDER BY lower(full_name), lower(email)',
+    "SELECT id, full_name, email, role FROM users WHERE role IN ('user','host','superhost') AND is_active AND email_verified_at IS NOT NULL ORDER BY lower(full_name), lower(email)",
   )
-  res.json({ hosts: rows.map(({ id, full_name, email }) => ({ id, name: full_name, email })) })
+  res.json({ hosts: rows.map(({ id, full_name, email, role }) => ({ id, name: full_name, email, role })) })
 }))
 
 app.get('/api/admin/users', requireAuth, requireSuperhost, asyncRoute(async (_req, res) => {
@@ -1195,6 +1220,10 @@ const updateListingSchema = createListingSchema.omit({ amenities: true }).partia
 app.patch('/api/admin/listings/:listingId', requireAuth, requireSuperhost, validateUuidParam('listingId'), validate(updateListingSchema), asyncRoute(async (req, res) => {
   const data = req.body
   const location = data.location?.split(',').map((part) => part.trim())
+  if (data.hostId) {
+    const host = await pool.query("SELECT 1 FROM users WHERE id=$1 AND role IN ('user','host','superhost') AND is_active AND email_verified_at IS NOT NULL", [data.hostId])
+    if (!host.rowCount) return res.status(400).json({ error: 'L’hôte sélectionné est introuvable, inactif ou non vérifié.' })
+  }
   const client = await pool.connect()
   try {
     await client.query('BEGIN')
@@ -1209,6 +1238,7 @@ app.patch('/api/admin/listings/:listingId', requireAuth, requireSuperhost, valid
       [req.params.listingId, data.title ?? null, data.description ?? null, location?.[0] ?? null, location ? location.at(-1) : null, data.price ?? null, data.category ?? null, data.image ?? null, data.hostId ?? null, data.status ?? null, data.address ?? null, data.wifiNetwork ?? null, data.wifiPassword ?? null, data.cleaningFee ?? null],
     )
     if (!result.rowCount) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Annonce introuvable.' }) }
+    if (data.hostId) await client.query("UPDATE users SET role='host', updated_at=now() WHERE id=$1 AND role='user'", [data.hostId])
     if (data.amenities) {
       await client.query('DELETE FROM listing_amenities WHERE listing_id=$1', [req.params.listingId])
       await client.query('INSERT INTO listing_amenities (listing_id, amenity) SELECT $1, unnest($2::text[]) ON CONFLICT DO NOTHING', [req.params.listingId, data.amenities])
@@ -1311,6 +1341,7 @@ app.post('/api/payments/verify', requireAuth, asyncRoute(async (req, res) => {
 }))
 
 const createBookingSchema = z.object({
+  taxableGuests: z.number().int().min(0).max(32).optional(),
   listingId: z.string().uuid(),
   checkIn: z.iso.date(),
   checkOut: z.iso.date(),
@@ -1397,7 +1428,7 @@ app.post('/api/bookings', requireAuth, validate(createBookingSchema), asyncRoute
        WHERE listing_id = $1 AND status = 'pending' AND expires_at <= now()`,
       [listingId],
     )
-    const pricing = await calculatePricingQuote(client, { listingId, checkIn, checkOut, guests, requestedAddons })
+    const pricing = await calculatePricingQuote(client, { listingId, checkIn, checkOut, guests, taxableGuests: req.body.taxableGuests, requestedAddons })
     const status = await availability(client, listingId, checkIn, checkOut)
     if (!status.available) {
       await client.query('ROLLBACK')
@@ -1710,6 +1741,9 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
 registerPricingAdminRoutes(app, requireAuth, requireSuperhost, asyncRoute)
+registerBillingRoutes(app, requireAuth, requireSuperhost, asyncRoute)
+registerAccountPaymentRoutes(app, requireAuth, asyncRoute, () => stripe)
+registerAccountTaxRoutes(app, requireAuth, asyncRoute)
 registerCalendarRoutes(app, requireAuth, asyncRoute)
 const calendarWorkerTimer = startCalendarWorker()
 export async function stopBackgroundTasksForTests() {
@@ -1725,6 +1759,7 @@ app.use(express.static(distDirectory, { index: false, maxAge: 0 }))
 app.get('/{*path}', (_req, res) => res.sendFile(join(distDirectory, 'index.html')))
 
 app.use((error, _req, res, _next) => {
+  if (error.code === 'TOURIST_TAX_CONFIGURATION') return res.status(422).json({ error: error.message })
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Corps JSON invalide.' })
   console.error('API request failed:', { code: error.code ?? 'api_error', message: error.message })
   res.status(500).json({ error: 'Une erreur serveur est survenue.' })
