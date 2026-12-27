@@ -27,7 +27,7 @@ const transporter = smtpHost
     })
   : null
 
-export async function sendBookingConfirmation({ to, guestName, title, checkIn, checkOut, total }) {
+export async function sendBookingConfirmation({ to, guestName, title, checkIn, checkOut, total, invoiceNumber, invoiceUrl }) {
   if (!transporter) {
     console.warn('SMTP is not configured; booking confirmation email was not sent.')
     return false
@@ -37,8 +37,8 @@ export async function sendBookingConfirmation({ to, guestName, title, checkIn, c
     from: mailFrom,
     to,
     subject: `Votre réservation StayCraft — ${title}`,
-    text: `Bonjour ${guestName},\n\nVotre réservation pour « ${title} » est confirmée.\nDates : ${checkIn} au ${checkOut}\nTotal : ${total.toFixed(2)} €\n\nMerci de votre confiance,\nStayCraft`,
-    html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#24352d"><h1>Réservation confirmée</h1><p>Bonjour ${escapeHtml(guestName)},</p><p>Votre réservation pour <strong>${escapeHtml(title)}</strong> est confirmée.</p><p>Dates : <strong>${escapeHtml(checkIn)}</strong> au <strong>${escapeHtml(checkOut)}</strong><br>Total : <strong>${total.toFixed(2)} €</strong></p><p>Merci de votre confiance,<br>StayCraft</p></div>`,
+    text: `Bonjour ${guestName},\n\nVotre réservation pour « ${title} » est confirmée.\nDates : ${checkIn} au ${checkOut}\nTotal : ${total.toFixed(2)} €${invoiceUrl ? `\n\nVotre facture${invoiceNumber ? ` (${invoiceNumber})` : ''} est disponible ici : ${invoiceUrl}` : ''}\n\nMerci de votre confiance,\nStayCraft`,
+    html: `<div style="font-family:Arial,sans-serif;max-width:600px;margin:auto;color:#24352d"><h1>Réservation confirmée</h1><p>Bonjour ${escapeHtml(guestName)},</p><p>Votre réservation pour <strong>${escapeHtml(title)}</strong> est confirmée.</p><p>Dates : <strong>${escapeHtml(checkIn)}</strong> au <strong>${escapeHtml(checkOut)}</strong><br>Total : <strong>${total.toFixed(2)} €</strong></p>${invoiceUrl ? `<p><a href="${escapeHtml(invoiceUrl)}" style="display:inline-block;padding:12px 18px;background:#24352d;color:#fff;text-decoration:none;border-radius:6px">Voir votre facture${invoiceNumber ? ` ${escapeHtml(invoiceNumber)}` : ''}</a></p>` : ''}<p>Merci de votre confiance,<br>StayCraft</p></div>`,
   })
   return true
 }

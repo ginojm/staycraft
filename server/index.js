@@ -26,6 +26,7 @@ import { registerPricingAdminRoutes } from './pricing-admin-routes.js'
 import { registerBillingRoutes } from './billing.js'
 import { completeStripeSetup, registerAccountPaymentRoutes } from './account-payments.js'
 import { registerAccountTaxRoutes } from './account-taxes.js'
+import { createInvoiceAccessUrl, ensureFinalInvoiceForReservation, registerInvoiceAccessRoute } from './invoice-service.js'
 
 const app = express()
 export { app }
@@ -314,6 +315,24 @@ export async function completeStripeCheckout(session, dependencies = {}) {
     client.release()
   }
 
+  if (emailData && reservationId) {
+    const invoiceClient = await paymentPool.connect()
+    try {
+      await invoiceClient.query('BEGIN')
+      const invoice = await ensureFinalInvoiceForReservation(invoiceClient, reservationId, null)
+      if (invoice) {
+        emailData.invoiceNumber = invoice.invoice_number
+        emailData.invoiceUrl = await createInvoiceAccessUrl(invoiceClient, invoice.id)
+      } else {
+        console.warn('[Billing] Invoice not generated: legal entity or pricing snapshot is not configured', { reservationId })
+      }
+      await invoiceClient.query('COMMIT')
+    } catch (error) {
+      await invoiceClient.query('ROLLBACK')
+      console.error('[Billing] Invoice generation failed after paid reservation', { reservationId, message: error.message })
+    } finally { invoiceClient.release() }
+  }
+
   if (emailData) {
     const emailClient = await paymentPool.connect()
     try {
@@ -335,6 +354,7 @@ export async function completeStripeCheckout(session, dependencies = {}) {
   } catch (error) {
     console.error('[ScheduledMessages] confirmation trigger failed', { code: error.code ?? 'confirmation_worker_error' })
   }
+  return { reservationId, invoiceNumber: emailData?.invoiceNumber || null, invoiceUrl: emailData?.invoiceUrl || null }
 }
 
 function formatConfirmationDate(value) {
@@ -1312,7 +1332,21 @@ app.get('/api/bookings', requireAuth, asyncRoute(async (req, res) => {
      WHERE r.guest_id = $1 ORDER BY r.created_at DESC`,
     [req.userId],
   )
-  res.json({ bookings: rows.map(bookingFromRow) })
+  const bookings = await Promise.all(rows.map(async (row) => {
+    const booking = bookingFromRow(row)
+    const invoice = (await pool.query("SELECT id,invoice_number FROM billing_invoices WHERE reservation_id=$1 AND invoice_type='final' AND status='issued' ORDER BY created_at DESC LIMIT 1", [row.id])).rows[0]
+    if (invoice) {
+      const invoiceClient = await pool.connect()
+      try {
+        await invoiceClient.query('BEGIN')
+        booking.invoiceNumber = invoice.invoice_number
+        booking.invoiceUrl = await createInvoiceAccessUrl(invoiceClient, invoice.id)
+        await invoiceClient.query('COMMIT')
+      } catch (error) { await invoiceClient.query('ROLLBACK'); throw error } finally { invoiceClient.release() }
+    }
+    return booking
+  }))
+  res.json({ bookings })
 }))
 
 app.post('/api/bookings/:bookingId/cancel', requireAuth, validateUuidParam('bookingId'), asyncRoute(async (req, res) => {
@@ -1336,8 +1370,8 @@ app.post('/api/payments/verify', requireAuth, asyncRoute(async (req, res) => {
   if (!draft.rowCount) return res.status(404).json({ error: 'Paiement introuvable.' })
   const session = await stripe.checkout.sessions.retrieve(sessionId)
   if (session.payment_status !== 'paid') return res.status(409).json({ error: 'Un incident est survenu lors du paiement de votre réservation, veuillez réessayer de nouveau. Votre réservation n’a pas été confirmée.' })
-  await completeStripeCheckout(session)
-  res.json({ confirmed: true })
+  const confirmation = await completeStripeCheckout(session)
+  res.json({ confirmed: true, invoice: confirmation?.invoiceUrl ? { number: confirmation.invoiceNumber, url: confirmation.invoiceUrl } : null })
 }))
 
 const createBookingSchema = z.object({
@@ -1744,6 +1778,7 @@ registerPricingAdminRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerBillingRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerAccountPaymentRoutes(app, requireAuth, asyncRoute, () => stripe)
 registerAccountTaxRoutes(app, requireAuth, asyncRoute)
+registerInvoiceAccessRoute(app, asyncRoute)
 registerCalendarRoutes(app, requireAuth, asyncRoute)
 const calendarWorkerTimer = startCalendarWorker()
 export async function stopBackgroundTasksForTests() {
@@ -1759,6 +1794,8 @@ app.use(express.static(distDirectory, { index: false, maxAge: 0 }))
 app.get('/{*path}', (_req, res) => res.sendFile(join(distDirectory, 'index.html')))
 
 app.use((error, _req, res, _next) => {
+  if (error instanceof z.ZodError) return res.status(400).json({ error: 'Informations invalides.', details: error.issues.map(({ path, message }) => ({ field: path.join('.'), message })) })
+  if ([400, 404, 409, 422].includes(error.statusCode)) return res.status(error.statusCode).json({ error: error.message })
   if (error.code === 'TOURIST_TAX_CONFIGURATION') return res.status(422).json({ error: error.message })
   if (error.type === 'entity.parse.failed') return res.status(400).json({ error: 'Corps JSON invalide.' })
   console.error('API request failed:', { code: error.code ?? 'api_error', message: error.message })

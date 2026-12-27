@@ -94,7 +94,7 @@ function getCommission(policy, platformSettings) {
   }
 }
 
-export function calculateQuote({ listing, rules = [], addons = [], services = [], commissionPolicy, platformSettings, taxRule, taxRules, taxProfile, checkIn, checkOut, guests, taxableGuests = guests, requestedAddons = [] }) {
+export function calculateQuote({ listing, rules = [], addons = [], services = [], commissionPolicy, platformSettings, taxRule, taxRules, taxProfile, billingVatRateBps = 0, checkIn, checkOut, guests, taxableGuests = guests, requestedAddons = [] }) {
   const nights = countNights(checkIn, checkOut)
   if (!Number.isInteger(guests) || guests < 1) throw new Error('Invalid guest count')
   if (!Number.isInteger(taxableGuests) || taxableGuests < 0 || taxableGuests > guests) throw Object.assign(new Error('Nombre de voyageurs assujettis invalide.'), { statusCode: 400 })
@@ -151,15 +151,16 @@ export function calculateQuote({ listing, rules = [], addons = [], services = []
     }
   }
   const serviceFeeCents = travelerCommissionCents + travelerCommissionVatCents
-  const travelerTotalCents = lodgingNetCents + addonsCents + cleaningCents + linenCents + serviceFeeCents + touristTaxCents
+  const vatCents = bpsAmount(lodgingNetCents, billingVatRateBps) + bpsAmount(addonsCents + cleaningCents + linenCents + serviceFeeCents, billingVatRateBps)
+  const travelerTotalCents = lodgingNetCents + addonsCents + cleaningCents + linenCents + serviceFeeCents + touristTaxCents + vatCents
   const hostNetCents = Math.max(0, lodgingNetCents + addonsCents + cleaningCents + linenCents - hostCommissionCents)
   return {
     currency: 'EUR',
-    input: { listingId: listing.id, checkIn, checkOut, guests, taxableGuests, requestedAddons, taxBreakdown },
+    input: { listingId: listing.id, checkIn, checkOut, guests, taxableGuests, requestedAddons, taxBreakdown, billingVat: { rateBps: billingVatRateBps, amountCents: vatCents, addedToTotal: true } },
     nights,
     nightlyBreakdown,
     addons: selected,
-    totals: { grossLodgingCents, discountsCents: discount.amount, lodgingNetCents, addonsCents, cleaningCents, linenCents, serviceFeeCents, touristTaxCents, travelerTotalCents, hostCommissionCents, hostNetCents },
+    totals: { grossLodgingCents, discountsCents: discount.amount, lodgingNetCents, addonsCents, cleaningCents, linenCents, serviceFeeCents, vatCents, touristTaxCents, travelerTotalCents, hostCommissionCents, hostNetCents },
     commission: { model: newPolicyActive ? commission.commission_model : 'legacy_traveler_only', baseCents: commissionBaseCents, travelerRateBps: travelerRate, hostRateBps: hostRate, travelerCommissionCents, travelerCommissionVatCents, hostCommissionCents },
     tax: { ruleId: taxRuleId, amountCents: touristTaxCents, configured: Boolean(taxProfile?.enabled) },
     taxRuleId,
@@ -195,7 +196,9 @@ export async function calculatePricingQuote(client, input) {
   }
   const availableIds = new Set([...addons.rows, ...services.rows].map((row) => String(row.id)))
   if (input.requestedAddons.some((item) => !availableIds.has(String(item.id)))) throw Object.assign(new Error('Une option sélectionnée n’est plus disponible.'), { statusCode: 400 })
-  return calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxRules, taxProfile, ...input })
+  const entity = (await client.query('SELECT vat_regime, vat_default_rate_bps FROM billing_legal_entity_versions WHERE valid_from <= CURRENT_DATE AND (valid_to IS NULL OR valid_to >= CURRENT_DATE) ORDER BY valid_from DESC, version_no DESC LIMIT 1')).rows[0]
+  const billingVatRateBps = entity?.vat_regime === 'normal' ? Number(entity.vat_default_rate_bps) : 0
+  return calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxRules, taxProfile, ...input, billingVatRateBps })
 }
 
 export async function persistPricingSnapshot(client, reservationId, quote) {

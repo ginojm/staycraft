@@ -33,6 +33,10 @@ test('Stripe reconciliation is atomic and concurrent notifications send one conf
       const sessionId = `cs_test_${randomUUID().replaceAll('-', '')}`
       await pool.query('INSERT INTO users (id,full_name,email) VALUES ($1,$2,$3)', [guest, 'Stripe Guest', `${guest}@example.invalid`])
       const payload = { listingId: '20000000-0000-4000-8000-000000000001', checkIn: '2035-01-10', checkOut: '2035-01-11', guests: 1, price: 90, serviceFee: 10, cleaningFee: 0, total: 100, addons: [] }
+      // Migration 035 masks all host listings by default. This fixture explicitly
+      // publishes the listing so the test reaches the calendar-conflict contract.
+      await pool.query("UPDATE listings SET status='published' WHERE id=$1", [payload.listingId])
+      assert.equal((await pool.query('SELECT status FROM listings WHERE id=$1', [payload.listingId])).rows[0].status, 'published')
       await pool.query('INSERT INTO checkout_drafts (id,guest_id,payload,stripe_session_id) VALUES ($1,$2,$3,$4)', [draft,guest,payload,sessionId])
       const session = { id: sessionId, payment_status: 'paid', amount_total: 10000, currency: 'eur', payment_intent: 'pi_mock', metadata: { draftId: draft } }
       mockStripe.checkout.sessions.retrieve = async () => session

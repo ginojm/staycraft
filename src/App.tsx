@@ -46,6 +46,8 @@ type Booking = {
   guests: number
   total: number
   status: string
+  invoiceNumber?: string
+  invoiceUrl?: string
   addons: { name: string; price: number; quantity: number; unitType: 'fixed' | 'hour' }[]
 }
 
@@ -330,6 +332,7 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false)
   const [confirmationOpen, setConfirmationOpen] = useState(false)
+  const [confirmationInvoice, setConfirmationInvoice] = useState<{ number?: string | null; url: string } | null>(null)
   const [verificationToken, setVerificationToken] = useState<string>()
   const [verificationOpen, setVerificationOpen] = useState(false)
   const [toast, setToast] = useState('')
@@ -367,8 +370,9 @@ function App() {
     window.history.replaceState(null, '', window.location.pathname)
     const failure = 'Un incident est survenu lors du paiement de votre réservation, veuillez réessayer de nouveau. Votre réservation n’a pas été confirmée.'
     if (payment !== 'success' || !sessionId) { setToast(failure); return }
-    void apiRequest('/payments/verify', token, { method: 'POST', body: JSON.stringify({ sessionId }) })
-      .then(async () => {
+    void apiRequest<{ confirmed: boolean; invoice?: { number?: string | null; url: string } | null }>('/payments/verify', token, { method: 'POST', body: JSON.stringify({ sessionId }) })
+      .then(async ({ invoice }) => {
+        setConfirmationInvoice(invoice ?? null)
         const [trips, inbox] = await Promise.all([
           apiRequest<{ bookings: Booking[] }>('/bookings', token),
           apiRequest<{ conversations: ApiConversation[] }>('/conversations', token),
@@ -687,6 +691,10 @@ function App() {
   }
 
   const openBooking = (stay: Stay) => {
+    if (profile && stay.hostId === profile.id) {
+      setToast('Vous ne pouvez pas réserver votre propre logement. Utilisez un compte voyageur distinct.')
+      return
+    }
     if (!profile) {
       setSelectedStay(null)
       setPendingStay(stay)
@@ -719,7 +727,7 @@ function App() {
       setStripeModalOpen(true)
     } catch (error) {
       console.error(error)
-      setToast('Un incident est survenu lors du paiement de votre réservation, veuillez réessayer de nouveau. Votre réservation n’a pas été confirmée.')
+      setToast(error instanceof Error ? error.message : 'Impossible de confirmer la réservation. Veuillez réessayer.')
     }
   }
 
@@ -953,7 +961,7 @@ function App() {
                     <img src={photoUrl(booking.image, 520)} alt={booking.title} />
                     <div className="trip-info"><span className="trip-status"><Check size={13} /> {booking.status === 'pending' ? 'En attente' : booking.status === 'confirmed' ? 'Confirmée' : booking.status === 'completed' ? 'Terminée' : 'Annulée'}</span><h3>{booking.title}</h3><p>{booking.location}</p><div className="trip-dates"><CalendarDays size={15} /> {formatDate(booking.checkIn)} — {formatDate(booking.checkOut)} <span>·</span> <Users size={15} /> {booking.guests} voyageur{booking.guests > 1 ? 's' : ''}</div>{booking.addons.length > 0 && <p className="trip-addons">Options : {booking.addons.map((addon) => `${addon.name}${addon.unitType === 'hour' ? ` (${addon.quantity} h)` : ''}`).join(' · ')}</p>}</div>
                     <div className="trip-total"><span>Total du séjour</span><strong>{booking.total} €</strong></div>
-                    <div className="trip-cancellation"><button type="button" className="text-button" disabled={!canCancelBooking(booking) || Boolean(cancellingBookingId)} onClick={() => void cancelBooking(booking)}>{cancellingBookingId === booking.id ? 'Annulation…' : booking.status === 'cancelled' ? 'Réservation annulée' : 'Annuler la réservation'}</button><small>Possible jusqu’à la veille de l’arrivée (heure de Martinique).</small></div>
+                    <div className="trip-cancellation">{booking.invoiceUrl && <a className="trip-invoice-link" href={booking.invoiceUrl} target="_blank" rel="noreferrer">Voir la facture{booking.invoiceNumber ? ` · ${booking.invoiceNumber}` : ''} <ArrowRight size={14} /></a>}<button type="button" className="text-button" disabled={!canCancelBooking(booking) || Boolean(cancellingBookingId)} onClick={() => void cancelBooking(booking)}>{cancellingBookingId === booking.id ? 'Annulation…' : booking.status === 'cancelled' ? 'Réservation annulée' : 'Annuler la réservation'}</button><small>Possible jusqu’à la veille de l’arrivée (heure de Martinique).</small></div>
                   </article>
                 ))}
               </div>
@@ -1021,7 +1029,7 @@ function App() {
         <button type="button" className="text-button" onClick={() => setAuthMode(authMode === 'register' ? 'login' : 'register')}>{authMode === 'register' ? 'J’ai déjà un compte' : 'Créer un compte'}</button>
         <p className="form-note">Mot de passe haché et informations enregistrées de façon sécurisée.</p>
       </form></Modal>}
-      {confirmationOpen && <Modal title="Reservation enregistree" subtitle="Votre sejour est confirme" onClose={() => setConfirmationOpen(false)}><div className="dialog-form confirmation-content"><div className="empty-icon"><Check size={25} /></div><p>Votre reservation a bien ete enregistree.</p><p className="form-note">La confirmation sera envoyee par e-mail{profile?.email ? ` a ${profile.email}` : ''}.</p><button className="button-dark full-button" onClick={() => setConfirmationOpen(false)}>Voir mes voyages <ArrowRight size={16} /></button></div></Modal>}
+      {confirmationOpen && <Modal title="Reservation enregistree" subtitle="Votre sejour est confirme" onClose={() => setConfirmationOpen(false)}><div className="dialog-form confirmation-content"><div className="empty-icon"><Check size={25} /></div><p>Votre reservation a bien ete enregistree.</p><p className="form-note">La confirmation sera envoyee par e-mail{profile?.email ? ` a ${profile.email}` : ''}.</p>{confirmationInvoice?.url && <a className="button-dark full-button confirmation-invoice-link" href={confirmationInvoice.url} target="_blank" rel="noreferrer">Voir votre facture{confirmationInvoice.number ? ` · ${confirmationInvoice.number}` : ''} <ArrowRight size={16} /></a>}<button className="button-dark full-button" onClick={() => setConfirmationOpen(false)}>Voir mes voyages <ArrowRight size={16} /></button></div></Modal>}
       {toast && <div className="toast" role="status"><Check size={17} /> {toast}</div>}
     </div>
   )
@@ -1209,7 +1217,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
   const [availableAddons, setAvailableAddons] = useState<BookingAddon[]>(addons)
   const [selectedAddonQuantities, setSelectedAddonQuantities] = useState<Record<string, number>>({})
   const nights = nightCount(start, end)
-  const [quote, setQuote] = useState<{ totals: { grossLodgingCents: number; cleaningCents: number; serviceFeeCents: number; touristTaxCents: number; travelerTotalCents: number }; nightlyBreakdown: { cents: number }[] } | null>(null)
+  const [quote, setQuote] = useState<{ input: { billingVat?: { rateBps: number } }; addons: { id: string; name: string; quantity: number; lineTotalCents: number }[]; totals: { grossLodgingCents: number; cleaningCents: number; serviceFeeCents: number; touristTaxCents: number; travelerTotalCents: number }; nightlyBreakdown: { cents: number }[] } | null>(null)
   const [quoteError, setQuoteError] = useState('')
   useEffect(() => {
     let active = true
@@ -1228,9 +1236,12 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
       .catch((error) => { if (active) { setQuote(null); setQuoteError(error instanceof Error ? error.message : 'Le devis est indisponible.') } })
     return () => { active = false }
   }, [token, stay.id, start, end, guestCount, taxableGuests, JSON.stringify(selectedAddons.map(({ id, quantity }) => ({ id, quantity })))])
-  const subtotal = quote ? quote.totals.grossLodgingCents / 100 : stay.price * nights
-  const serviceFee = quote ? quote.totals.serviceFeeCents / 100 : Math.round(subtotal * 0.12)
-  const addonsTotal = selectedAddons.reduce((total, addon) => total + addon.price * addon.quantity, 0)
+  const vatRate = quote?.input?.billingVat?.rateBps ?? 0
+  const cleaningTtcCents = quote ? quote.totals.cleaningCents + Math.round(quote.totals.cleaningCents * vatRate / 10000) : 0
+  const quotedOptions = (quote?.addons ?? []).map((addon) => ({ ...addon, totalTtcCents: addon.lineTotalCents + Math.round(addon.lineTotalCents * vatRate / 10000) }))
+  // Allocate rounding differences to the accommodation aggregate so displayed
+  // items always sum to the authoritative amount charged by Checkout.
+  const lodgingTtcCents = quote ? quote.totals.travelerTotalCents - quote.totals.touristTaxCents - cleaningTtcCents - quotedOptions.reduce((sum, addon) => sum + addon.totalTtcCents, 0) : 0
   const groupedAddons = addonCategories
     .map((category) => ({ category, items: availableAddons.filter((addon) => addon.category === category) }))
     .filter((group) => group.items.length > 0)
@@ -1295,12 +1306,14 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
         </div>
       </fieldset>}
       <div className="price-breakdown">
-        <div><span>{stay.price} € × {nights} nuit{nights > 1 ? 's' : ''}</span><span>{subtotal} €</span></div>
-        <div><span>Frais de service</span><span>{serviceFee} €</span></div>
-        <div><span>Ménage</span><span>{formatEuro(stay.cleaningFee)}</span></div>
-        {selectedAddons.map((addon) => <div key={addon.id}><span>{addon.name}{addon.priceUnit === 'hour' ? ` × ${addon.quantity} h` : ''}</span><span>{formatEuro(addon.price * addon.quantity)}</span></div>)}
-        {quote?.totals.touristTaxCents ? <div><span>Taxe de sÃ©jour</span><span>{formatEuro(quote.totals.touristTaxCents / 100)}</span></div> : null}
-        <div className="price-total-line"><strong>Total</strong><strong>{formatEuro(quote ? quote.totals.travelerTotalCents / 100 : subtotal + serviceFee + stay.cleaningFee + addonsTotal)}</strong></div>
+        {quote ? <>
+          <div><span>{formatEuro(lodgingTtcCents / (100 * Math.max(1, nights)))} TTC × {nights} nuit{nights > 1 ? 's' : ''}</span><span>{formatEuro(lodgingTtcCents / 100)}</span></div>
+          <div><span>Taxe de séjour</span><span>{formatEuro(quote.totals.touristTaxCents / 100)}</span></div>
+          <div><span>Frais de ménage TTC</span><span>{formatEuro(cleaningTtcCents / 100)}</span></div>
+          {quotedOptions.map((addon) => <div key={addon.id}><span>{addon.name} TTC</span><span>{formatEuro(addon.totalTtcCents / 100)}</span></div>)}
+          <p className="form-note">Commission et TVA incluses dans les prix TTC. Tarif moyen par nuit après remises.</p>
+          <div className="price-total-line"><strong>Total TTC</strong><strong>{formatEuro(quote.totals.travelerTotalCents / 100)}</strong></div>
+        </> : <p role="status">Calcul du prix TTC…</p>}
       </div>
       {quoteError && <p className="wizard-error" role="alert">{quoteError}</p>}
       <button className="button-dark full-button" type="submit" disabled={!quote || Boolean(quoteError)}>Payer avec Stripe <Check size={17} /></button>
