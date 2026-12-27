@@ -1,0 +1,61 @@
+import { test } from 'node:test'
+import assert from 'node:assert/strict'
+import { randomUUID } from 'node:crypto'
+import { spawnSync } from 'node:child_process'
+import pg from 'pg'
+import jwt from 'jsonwebtoken'
+
+test('legal entity current API: initial setup, authorization, revisions and invoice preservation', { skip: !process.env.TEST_DATABASE_URL }, async () => {
+  const admin = new pg.Client({ connectionString: process.env.TEST_DATABASE_URL })
+  const database = `staycraft_legal_${randomUUID().replaceAll('-', '')}`
+  await admin.connect()
+  let pool, api, stop
+  try {
+    await admin.query(`CREATE DATABASE "${database}"`)
+    const url = new URL(process.env.TEST_DATABASE_URL); url.pathname = `/${database}`
+    const env = { ...process.env, DATABASE_URL: url.href, APP_ENV: 'staging', STRIPE_MODE: 'disabled', ENABLE_STRIPE_PAYMENTS: 'false', ENABLE_PAYOUTS: 'false', ENABLE_CALENDAR_SYNC: 'false', ENABLE_SCHEDULED_MESSAGES: 'false', JWT_SECRET: 'legal_test_only_long_random_placeholder_1234567890', NODE_ENV: 'test', STAYCRAFT_TEST_NO_LISTEN: '1' }
+    const migration = spawnSync(process.execPath, ['server/migrate.js'], { env, encoding: 'utf8' })
+    assert.equal(migration.status, 0, migration.stderr)
+    Object.assign(process.env, env)
+    pool = (await import('./db.js')).pool
+    const server = await import('./index.js'); stop = server.stopBackgroundTasksForTests
+    api = server.app.listen(0, '127.0.0.1'); await new Promise((resolve) => api.once('listening', resolve))
+    const base = `http://127.0.0.1:${api.address().port}/api/admin/billing/legal-entities`
+    const adminId = randomUUID(), userId = randomUUID(), hostId = randomUUID(), inactiveId = randomUUID()
+    for (const [id, role, active] of [[adminId, 'superhost', true], [userId, 'user', true], [hostId, 'host', true], [inactiveId, 'superhost', false]]) {
+      await pool.query('INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,$2,$3,$4,$5,now())', [id, 'Test isolated', `${id}@example.invalid`, role, active])
+    }
+    const token = (id) => jwt.sign({ sub: id }, env.JWT_SECRET, { expiresIn: '1h', issuer: 'foyaltoloman-api' })
+    const request = (path, method = 'GET', body, id = adminId) => fetch(`${base}${path}`, { method, headers: { 'content-type': 'application/json', ...(id ? { authorization: `Bearer ${token(id)}` } : {}) }, ...(body ? { body: JSON.stringify(body) } : {}) })
+    assert.equal((await request('/current', 'GET', null, null)).status, 401)
+    for (const id of [userId, hostId, inactiveId]) assert.equal((await request('/current', 'PATCH', {}, id)).status, 403)
+    const empty = await request('/current'); assert.equal(empty.status, 200); assert.deepEqual(await empty.json(), { entity: null, configurationRequired: true, hasScheduledEntity: false })
+    const today = new Date().toISOString().slice(0, 10)
+    const data = { legalName: 'GINOT-IMMO SAS', tradingName: 'FoyalStays', legalForm: 'SAS', registrationNumber: 'TEST ISOLATED', vatNumber: '', addressLine: 'Adresse de test isolé', postalCode: '00000', city: 'Test', country: 'France', vatRegime: 'normal', vatDefaultRateBps: 850, invoicePrefix: 'TEST', validFrom: today, shareCapital: '1000.00', siren: '123456789', siret: '12345678900001', rcs: 'RCS TEST', billingEmail: 'billing@example.invalid', billingPhone: '0000000000', logoUrl: 'https://example.invalid/logo.png', legalNotices: 'Mentions de test uniquement' }
+    const missing = await request('/current', 'PATCH', data); assert.equal(missing.status, 409); assert.equal((await missing.json()).code, 'LEGAL_ENTITY_NOT_CONFIGURED')
+    const created = await request('', 'POST', data); assert.equal(created.status, 201); const first = (await created.json()).entity
+    assert.equal(first.validFrom, today); assert.equal(first.invoicePrefix, 'TEST'); assert.equal(first.siret, data.siret)
+    assert.equal((await request('', 'POST', data)).status, 409)
+    for (const invalid of [{ ...data, legalName: '' }, { ...data, validFrom: `${today}T00:00:00.000Z` }, { ...data, billingEmail: 'bad' }, { ...data, vatDefaultRateBps: 10001 }, { ...data, siret: '99999999900001' }]) assert.equal((await request('/current', 'PATCH', invalid)).status, 400)
+    await pool.query(`INSERT INTO billing_invoices (invoice_number,invoice_type,status,issuer_snapshot,customer_snapshot,total_cents,issued_at) VALUES ('TEST-OLD','final','issued',$1::jsonb,'{}',10850,now())`, [JSON.stringify(first)])
+    const sequenceBefore = (await pool.query('SELECT * FROM billing_invoice_sequences')).rows
+    const updated = await request('/current', 'PATCH', { ...data, versionNo: first.versionNo, addressLine: 'Nouvelle adresse isolée', legalNotices: 'Mentions modifiées' }); assert.equal(updated.status, 200)
+    const revision = (await updated.json()).entity
+    assert.equal(revision.versionNo, first.versionNo + 1)
+    const reload = (await (await request('/current')).json()).entity
+    assert.equal(reload.addressLine, 'Nouvelle adresse isolée'); assert.equal(reload.legalNotices, 'Mentions modifiées'); assert.equal(reload.validFrom, today)
+    assert.equal((await request('/current', 'PATCH', { ...data, versionNo: first.versionNo })).status, 409)
+    assert.deepEqual((await pool.query("SELECT issuer_snapshot FROM billing_invoices WHERE invoice_number='TEST-OLD'")).rows[0].issuer_snapshot, first)
+    assert.deepEqual((await pool.query('SELECT * FROM billing_invoice_sequences')).rows, sequenceBefore)
+    assert.equal((await pool.query('SELECT address_line FROM billing_legal_entity_versions WHERE version_no=$1', [first.versionNo])).rows[0].address_line, data.addressLine)
+    // A scheduled version must not be modified as if it were the active one.
+    await pool.query("UPDATE billing_legal_entity_versions SET valid_from=CURRENT_DATE+30 WHERE version_no=$1", [revision.versionNo])
+    assert.equal((await (await request('/current')).json()).entity.versionNo, first.versionNo)
+  } finally {
+    if (api) await new Promise((resolve) => api.close(resolve))
+    if (stop) await stop()
+    if (pool) await pool.end()
+    await admin.query(`DROP DATABASE IF EXISTS "${database}"`)
+    await admin.end()
+  }
+})

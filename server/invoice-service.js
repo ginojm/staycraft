@@ -5,7 +5,7 @@ import { renderInvoicePdf } from './invoice-pdf.js'
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
 
 function snapshotEntity(row) {
-  return { legalName: row.legal_name, tradingName: row.trading_name, legalForm: row.legal_form, registrationNumber: row.registration_number, vatNumber: row.vat_number, addressLine: row.address_line, postalCode: row.postal_code, city: row.city, country: row.country, vatRegime: row.vat_regime, vatDefaultRateBps: row.vat_default_rate_bps, versionNo: row.version_no, validFrom: row.valid_from }
+  return { ...(row.legal_details || {}), legalName: row.legal_name, tradingName: row.trading_name, legalForm: row.legal_form, registrationNumber: row.registration_number, vatNumber: row.vat_number, addressLine: row.address_line, postalCode: row.postal_code, city: row.city, country: row.country, vatRegime: row.vat_regime, vatDefaultRateBps: row.vat_default_rate_bps, versionNo: row.version_no, validFrom: row.valid_from }
 }
 function invoiceNumber(prefix, sequence) { return `${prefix}-${new Date().getUTCFullYear()}-${String(sequence).padStart(6, '0')}` }
 function hashToken(token) { return createHash('sha256').update(token).digest('hex') }

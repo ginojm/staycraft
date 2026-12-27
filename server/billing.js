@@ -1,10 +1,9 @@
 import { z } from 'zod'
 import { pool } from './db.js'
 import { attachmentsSchema, prepareAttachments } from './attachments.js'
+import { entitySnapshot, registerLegalEntityRoutes } from './legal-entities.js'
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
-const billingDate = (value) => value instanceof Date ? value.toISOString().slice(0, 10) : String(value).slice(0, 10)
-const legalEntity = z.object({ legalName: z.string().trim().min(2).max(160), tradingName: z.string().trim().min(1).max(120).default('FoyalStays'), legalForm: z.string().trim().min(1).max(80).default('SAS'), registrationNumber: z.string().trim().min(1).max(80), vatNumber: z.string().trim().max(80).nullable().optional(), addressLine: z.string().trim().min(1).max(240), postalCode: z.string().trim().min(1).max(20), city: z.string().trim().min(1).max(120), country: z.string().trim().min(1).max(80).default('France'), vatRegime: z.enum(['normal', 'franchise', 'exempt']).default('normal'), vatDefaultRateBps: z.number().int().min(0).max(10000).default(0), invoicePrefix: z.string().trim().regex(/^[A-Z0-9]{2,8}$/).default('GIN'), validFrom: date })
 const leaseInput = z.object({ listingId: z.string().uuid(), contractReference: z.string().trim().min(1).max(160), signedOn: date.nullable().optional(), startsOn: date, endsOn: date.nullable().optional(), variableRentBps: z.number().int().min(0).max(10000), rentBase: z.enum(['lodging_excluding_vat', 'lodging_including_vat', 'operating_revenue_excluding_vat', 'operating_revenue_including_vat']), notes: z.string().trim().max(5000).default('') })
 const lineInput = z.object({ category: z.enum(['lodging', 'annex', 'vat', 'tourist_tax']), description: z.string().trim().min(1).max(500), quantity: z.number().positive().max(100000).default(1), unitAmountExclVatCents: z.number().int().min(0), subtotalExclVatCents: z.number().int().min(0), vatRateBps: z.number().int().min(0).max(10000).default(0), vatCents: z.number().int().min(0).default(0), totalCents: z.number().int().min(0), metadata: z.record(z.string(), z.unknown()).default({}) })
 const invoiceInput = z.object({ invoiceType: z.enum(['deposit', 'final', 'credit']), status: z.enum(['draft', 'issued']).default('draft'), reservationId: z.string().uuid().nullable().optional(), originalInvoiceId: z.string().uuid().nullable().optional(), customer: z.record(z.string(), z.unknown()), lines: z.array(lineInput).min(1).max(100) })
@@ -13,14 +12,10 @@ async function currentEntity(onDate = new Date().toISOString().slice(0, 10)) {
   return (await pool.query(`SELECT * FROM billing_legal_entity_versions WHERE valid_from <= $1 AND (valid_to IS NULL OR valid_to >= $1) ORDER BY valid_from DESC, version_no DESC LIMIT 1`, [onDate])).rows[0] || null
 }
 
-function entitySnapshot(row) {
-  if (!row) return null
-  return { legalName: row.legal_name, tradingName: row.trading_name, legalForm: row.legal_form, registrationNumber: row.registration_number, vatNumber: row.vat_number, addressLine: row.address_line, postalCode: row.postal_code, city: row.city, country: row.country, vatRegime: row.vat_regime, vatDefaultRateBps: row.vat_default_rate_bps, versionNo: row.version_no, validFrom: row.valid_from }
-}
-
 function invoiceNumber(prefix, sequence) { return `${prefix}-${new Date().getUTCFullYear()}-${String(sequence).padStart(6, '0')}` }
 
 export function registerBillingRoutes(app, auth, admin, route) {
+  registerLegalEntityRoutes(app, auth, admin, route)
   app.get('/api/admin/billing/overview', auth, admin, route(async (_req, res) => {
     const [entity, versions, leases, invoices, statements, reservations] = await Promise.all([
       currentEntity(),
@@ -35,40 +30,6 @@ export function registerBillingRoutes(app, auth, admin, route) {
       pool.query(`SELECT r.id, r.check_in, r.check_out, r.status, guest.full_name AS guest_name, l.title FROM reservations r JOIN users guest ON guest.id=r.guest_id JOIN listings l ON l.id=r.listing_id ORDER BY r.created_at DESC LIMIT 200`),
     ])
     res.json({ entity: entitySnapshot(entity), versions: versions.rows, leases: leases.rows, invoices: invoices.rows, statements: statements.rows, reservations: reservations.rows, capabilities: { automaticOwnerPayouts: false, manualOwnerPayouts: false, reason: 'Les reversements restent désactivés tant que chaque bail n’est pas validé juridiquement, comptablement et bancairement.' } })
-  }))
-
-  app.post('/api/admin/billing/legal-entities', auth, admin, route(async (req, res) => {
-    const data = legalEntity.parse(req.body)
-    const client = await pool.connect()
-    try {
-      await client.query('BEGIN')
-      const previous = await client.query('SELECT id, valid_from FROM billing_legal_entity_versions WHERE valid_to IS NULL ORDER BY version_no DESC LIMIT 1 FOR UPDATE')
-      if (previous.rows[0] && data.validFrom <= String(previous.rows[0].valid_from).slice(0, 10)) return res.status(409).json({ error: 'La nouvelle version légale doit prendre effet après la version actuelle.' })
-      if (previous.rows[0]) await client.query('UPDATE billing_legal_entity_versions SET valid_to = ($1::date - 1) WHERE id = $2', [data.validFrom, previous.rows[0].id])
-      const result = await client.query(`INSERT INTO billing_legal_entity_versions (version_no, legal_name, trading_name, legal_form, registration_number, vat_number, address_line, postal_code, city, country, vat_regime, vat_default_rate_bps, invoice_prefix, valid_from, created_by)
-        SELECT COALESCE(max(version_no), 0) + 1, $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 FROM billing_legal_entity_versions RETURNING *`, [data.legalName, data.tradingName, data.legalForm, data.registrationNumber, data.vatNumber ?? null, data.addressLine, data.postalCode, data.city, data.country, data.vatRegime, data.vatDefaultRateBps, data.invoicePrefix, data.validFrom, req.userId])
-      await client.query('COMMIT'); res.status(201).json({ entity: entitySnapshot(result.rows[0]) })
-    } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
-  }))
-
-  app.patch('/api/admin/billing/legal-entities/current', auth, admin, route(async (req, res) => {
-    const data = legalEntity.parse(req.body)
-    const client = await pool.connect()
-    try {
-      await client.query('BEGIN')
-      const current = (await client.query('SELECT * FROM billing_legal_entity_versions WHERE valid_to IS NULL ORDER BY version_no DESC LIMIT 1 FOR UPDATE')).rows[0]
-      if (!current) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Aucune identité légale active.' }) }
-      const issuedInvoices = await client.query(`SELECT 1 FROM billing_invoices WHERE status='issued' AND issuer_snapshot->>'versionNo'=$1 LIMIT 1`, [String(current.version_no)])
-      if (!issuedInvoices.rowCount) {
-        const updated = await client.query(`UPDATE billing_legal_entity_versions SET legal_name=$2,trading_name=$3,legal_form=$4,registration_number=$5,vat_number=$6,address_line=$7,postal_code=$8,city=$9,country=$10,vat_regime=$11,vat_default_rate_bps=$12,invoice_prefix=$13 WHERE id=$1 RETURNING *`, [current.id, data.legalName, data.tradingName, data.legalForm, data.registrationNumber, data.vatNumber ?? null, data.addressLine, data.postalCode, data.city, data.country, data.vatRegime, data.vatDefaultRateBps, data.invoicePrefix])
-        await client.query('COMMIT'); return res.json({ entity: entitySnapshot(updated.rows[0]), mode: 'updated' })
-      }
-      const currentFrom = billingDate(current.valid_from); const requestedFrom = data.validFrom > currentFrom ? data.validFrom : new Date(`${currentFrom}T12:00:00Z`); if (requestedFrom instanceof Date) requestedFrom.setUTCDate(requestedFrom.getUTCDate() + 1); const effectiveFrom = requestedFrom instanceof Date ? requestedFrom.toISOString().slice(0, 10) : requestedFrom
-      await client.query('UPDATE billing_legal_entity_versions SET valid_to=($1::date - 1) WHERE id=$2', [effectiveFrom, current.id])
-      const version = await client.query(`INSERT INTO billing_legal_entity_versions (version_no,legal_name,trading_name,legal_form,registration_number,vat_number,address_line,postal_code,city,country,vat_regime,vat_default_rate_bps,invoice_prefix,valid_from,created_by)
-        SELECT COALESCE(max(version_no),0)+1,$1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14 FROM billing_legal_entity_versions RETURNING *`, [data.legalName, data.tradingName, data.legalForm, data.registrationNumber, data.vatNumber ?? null, data.addressLine, data.postalCode, data.city, data.country, data.vatRegime, data.vatDefaultRateBps, data.invoicePrefix, effectiveFrom, req.userId])
-      await client.query('COMMIT'); res.json({ entity: entitySnapshot(version.rows[0]), mode: 'new_version' })
-    } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
   }))
 
   app.post('/api/admin/billing/leases', auth, admin, route(async (req, res) => {
