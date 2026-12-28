@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
 import { apiRequest } from './api'
 import './payouts.css'
@@ -81,7 +82,7 @@ export default function Payouts({ token }: { token: string }) {
   return <div className="revenue-layout"><nav className="revenue-navigation" aria-label="Revenus"><h2>Revenus</h2>{([
     ['performance', 'Performances', BarChart3], ['upcoming', 'À venir', CalendarClock], ['paid', 'Montant payé', CalendarCheck], ['reports', 'Rapports', FileText],
   ] as const).map(([key, label, Icon]) => <button key={key} aria-current={section === key ? 'page' : undefined} onClick={() => setSection(key)}><Icon size={20} />{label}</button>)}</nav><div className="payouts-panel revenue-content"><header className="revenue-heading"><h2>{title}</h2><div><button onClick={() => setEditor(editor === 'create' ? null : 'create')}><Plus size={16} />Créer</button><button onClick={() => setEditor(editor === 'import' ? null : 'import')}><Upload size={16} />Importer</button></div></header>
-    {!capabilities.canExecute && <p role="status" className="manage-notice">Staging : consultation et simulation disponibles ; reversements réels et écritures comptables désactivés.</p>}{error && <p role="alert" className="wizard-error">{error}</p>}{notice && <p role="status">{notice}</p>}
+    {!capabilities.canExecute && <p role="status" className="manage-notice">Staging : consultation et simulation disponibles ; reversements réels et écritures comptables désactivés.</p>}{error && <ErrorSnackbar>{error}</ErrorSnackbar>}{notice && <p role="status">{notice}</p>}
     <div className="revenue-toolbar"><h3>Récapitulatif</h3><select aria-label="Période" value={month ? 'month' : 'year'} onChange={(e) => setMonth(e.target.value === 'year' ? '' : String(new Date().getMonth() + 1).padStart(2, '0'))}><option value="month">Vue mensuelle</option><option value="year">Vue annuelle</option></select><div className="revenue-year"><button aria-label="Année précédente" onClick={() => setYear(year - 1)}><ChevronLeft size={18} /></button><strong>{year}</strong><button aria-label="Année suivante" onClick={() => setYear(year + 1)}><ChevronRight size={18} /></button></div></div>
     <label className="revenue-property">Logement <select value={listingFilter} onChange={(e) => setListingFilter(e.target.value)}><option value="">Tous les logements</option>{listings.map((l) => <option key={l.id} value={l.id}>{l.title}</option>)}</select></label>
     {loading && <p role="status">Chargement des revenus…</p>}

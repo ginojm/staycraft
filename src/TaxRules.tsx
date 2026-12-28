@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
 import { CheckCircle2, Edit3, FilePenLine, Plus, CircleHelp } from 'lucide-react'
 import { apiRequest } from './api'
@@ -39,7 +40,7 @@ export default function TaxRules({token,rules,onSaved}:{token:string;rules:Rule[
   const validate=async(id:string)=>{setBusy(true);setError('');try{await apiRequest(`/admin/pricing/tax-rules/${id}`,token,{method:'PATCH',body:JSON.stringify({status:'validated'})});await onSaved()}catch(reason){setError(reason instanceof Error?reason.message:'Validation impossible.')}finally{setBusy(false)}}
   const singleDay=form.until&&form.until===form.from
   const badPeriod=!!form.until&&form.until<form.from
-  return <section className="pricing-engine-panel tax-rules-panel"><header className="settings-heading"><div><p className="settings-kicker">ADMINISTRATION · FISCALITÉ</p><h1>Fiscalité touristique</h1><p>Tarifs réglementaires par commune, classement et période. Aucune prolongation automatique des tarifs.</p></div></header>{error&&<p role="alert" className="wizard-error">{error}</p>}{notice&&<p role="status" className="pricing-notice">{notice}</p>}
+  return <section className="pricing-engine-panel tax-rules-panel"><header className="settings-heading"><div><p className="settings-kicker">ADMINISTRATION · FISCALITÉ</p><h1>Fiscalité touristique</h1><p>Tarifs réglementaires par commune, classement et période. Aucune prolongation automatique des tarifs.</p></div></header>{error&&<ErrorSnackbar>{error}</ErrorSnackbar>}{notice&&<p role="status" className="pricing-notice">{notice}</p>}
     <article className="pricing-card"><h2>{editingRule?'Modifier le brouillon':'Ajouter une période fiscale'}</h2><form className="pricing-fields" onSubmit={(event)=>{event.preventDefault();void save()}}>
       <label>Année fiscale<input name="tax-year" type="number" min="2000" max="2100" required value={year} onChange={(event)=>{const selected=Number(event.target.value);if(selected>=2000&&selected<=2100){setYear(selected);change({from:`${selected}-01-01`,until:`${selected}-12-31`})}}}/></label>
       <CommuneSelect token={token} value={form.commune} code={form.codeInsee} name="tax-commune" onChange={(item)=>change({commune:item.name,codeInsee:item.code})}/>
@@ -48,7 +49,7 @@ export default function TaxRules({token,rules,onSaved}:{token:string;rules:Rule[
       <label>Fin de validité<input name="tax-valid-to" type="date" min={form.from} value={form.until} onChange={(e)=>change({until:e.target.value})}/></label>
       <p className="pricing-muted">Laissez la fin vide uniquement si la source réglementaire confirme l’absence de date de fin. Les bornes sont inclusives ; la nuit du départ n’est pas taxée.</p>
       {!form.until&&<label>Justification réglementaire de l’absence de fin<textarea name="tax-open-ended-reason" required maxLength={2000} value={form.openEndedReason} onChange={(e)=>change({openEndedReason:e.target.value})}/></label>}
-      {singleDay&&<p role="status" className="pricing-warning">Attention : ce tarif couvre une seule journée. Les autres dates ne seront pas couvertes.</p>}{badPeriod&&<p role="alert" className="wizard-error">La fin de validité précède le début.</p>}
+      {singleDay&&<p role="status" className="pricing-warning">Attention : ce tarif couvre une seule journée. Les autres dates ne seront pas couvertes.</p>}{badPeriod&&<ErrorSnackbar>La fin de validité précède le début.</ErrorSnackbar>}
       {form.classification==='0'?<><label>Taux proportionnel (%)<input name="tax-percent" type="number" min="1" max="5" step="0.01" required value={form.percent} onChange={(e)=>change({percent:e.target.value})}/></label><label>Plafond officiel par personne/nuit (€)<input name="tax-cap" type="number" min="0" step="0.01" required value={form.cap} onChange={(e)=>change({cap:e.target.value})}/></label></>:<label>Tarif par personne/nuit (€)<input name="tax-amount" type="number" min="0" step="0.01" required value={form.amount} onChange={(e)=>change({amount:e.target.value})}/></label>}
       <label>Source réglementaire officielle<input name="tax-source" type="url" required value={form.source} onChange={(e)=>change({source:e.target.value})}/></label>
       <button className="button-dark" disabled={busy||badPeriod||!form.codeInsee}>{editingRule?<Edit3 size={16}/>:<Plus size={16}/>}Enregistrer le brouillon</button>{editingRule&&<button type="button" className="text-button" onClick={reset}>Annuler</button>}

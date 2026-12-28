@@ -1,0 +1,8 @@
+.error-snackbar-stack { position: fixed; inset: auto 16px 24px auto; width: min(460px, calc(100vw - 32px)); max-height: calc(100dvh - 48px); margin: 0; padding: 4px; border: 0; background: transparent; overflow-y: auto; z-index: 2147483647; }
+.error-snackbar-stack:popover-open { display: grid; gap: 12px; }
+.error-snackbar { display: flex; align-items: flex-start; gap: 12px; padding: 16px; border: 1px solid #e8c1bd; border-radius: 12px; background: #fff; color: #222; box-shadow: 0 6px 24px #0002; font-size: 14px; line-height: 1.5; }
+.error-snackbar > svg { flex-shrink: 0; color: #b3261e; margin-top: 2px; }
+.error-snackbar > span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.error-snackbar > button { display: grid; place-items: center; flex-shrink: 0; width: 32px; height: 32px; padding: 0; border: 0; border-radius: 50%; background: transparent; color: #222; }
+.error-snackbar > button:hover { background: #f2f2f2; }
+@media (max-width: 600px) { .error-snackbar-stack { bottom: max(16px, env(safe-area-inset-bottom)); } }

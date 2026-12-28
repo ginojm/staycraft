@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowRight,
@@ -284,7 +285,7 @@ function CalendarPicker({ start, end, blockedRanges, onChange }: { start: string
       return <button key={key} type="button" className={`booking-calendar-day ${!inMonth ? 'is-outside' : ''} ${blocked ? 'is-blocked' : ''} ${blockedStart ? 'is-blocked-start' : ''} ${blockedEnd ? 'is-blocked-end' : ''} ${selected ? 'is-selected' : ''} ${between ? 'is-between' : ''}`} disabled={past || (blocked && !departureBoundaryAvailable) || !inMonth} onClick={() => selectDate(key)} title={blockedStart ? 'Disponible pour un départ uniquement' : blockedEnd ? 'Disponible pour une arrivée' : blocked ? 'Déjà réservé' : 'Disponible'} aria-label={`${key}${blockedStart ? ', départ uniquement' : blockedEnd ? ', arrivée disponible' : blocked ? ', déjà réservé' : ''}`}><span className="calendar-day-number">{date.getDate()}</span>{inMonth && (blocked || blockedEnd) && <span aria-hidden="true" className={`calendar-reservation-band ${blockedStart ? 'band-start' : ''} ${blockedEnd ? 'band-end' : ''}`} />}</button>
     })}</div>
     <div className="booking-calendar-legend"><span><i className="booking-calendar-dot is-free" /> Disponible</span><span><i className="booking-calendar-dot is-occupied" /> Réservé</span></div>
-    {calendarError && <p className="booking-calendar-error">{calendarError}</p>}
+    {calendarError && <ErrorSnackbar>{calendarError}</ErrorSnackbar>}
   </div>
 }
 
@@ -1098,7 +1099,7 @@ function MessagesPanel({
   return (
     <div className="messages-page">
       {isSuperhost && messagingSettingsOpen && <MessagingSettings token={token} onClose={() => setMessagingSettingsOpen(false)} onDraft={onDraftChange} conversations={conversations} onSelect={onSelectConversation} />}
-      {mutationError && <p role="alert" className="wizard-error">{mutationError}</p>}
+      {mutationError && <ErrorSnackbar>{mutationError}</ErrorSnackbar>}
       {contextMenu && <div className="message-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }}>
         <button role="menuitem" disabled={mutationBusy} onClick={() => { setEditingMessage({ id: contextMenu.message.id, conversationId: contextMenu.conversationId, body: contextMenu.message.text }); setContextMenu(null) }}>Modifier</button>
         <button role="menuitem" disabled={mutationBusy} onClick={() => { if (window.confirm('Supprimer définitivement ce message ?')) void mutateMessage(contextMenu.conversationId, contextMenu.message.id, null) }}>Supprimer</button>
@@ -1205,7 +1206,7 @@ function StripeCheckoutModal({ clientSecret, onClose }: { clientSecret: string; 
     }
   }, [clientSecret])
 
-  return <Modal title="Paiement sécurisé" subtitle="Réglez votre réservation directement dans Foyaltoloman" onClose={onClose} wide><div className="stripe-checkout-shell">{loading && <p className="stripe-checkout-status">Chargement du paiement sécurisé…</p>}{error ? <div className="stripe-checkout-error"><strong>Paiement indisponible</strong><p>{error}</p><button className="button-dark" onClick={onClose}>Fermer</button></div> : <div ref={checkoutContainer} className="stripe-checkout-container" />}</div></Modal>
+  return <Modal title="Paiement sécurisé" subtitle="Réglez votre réservation directement dans Foyaltoloman" onClose={onClose} wide><div className="stripe-checkout-shell">{loading && <p className="stripe-checkout-status">Chargement du paiement sécurisé…</p>}{error ? <div className="stripe-checkout-error"><strong>Paiement indisponible</strong><ErrorSnackbar>{error}</ErrorSnackbar><button className="button-dark" onClick={onClose}>Fermer</button></div> : <div ref={checkoutContainer} className="stripe-checkout-container" />}</div></Modal>
 }
 
 function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, initialCheckOut, initialGuests, onClose, onPreviewAddon, onConfirm }: { token: string; stay: Stay; addons: BookingAddon[]; blockedRanges: BookingRange[]; initialCheckIn: string; initialCheckOut: string; initialGuests: number; onClose: () => void; onPreviewAddon: (addon: BookingAddon) => void; onConfirm: (stay: Stay, checkIn: string, checkOut: string, guests: number, addOns: { id: string; quantity: number }[], taxableGuests?: number) => void }) {
@@ -1315,7 +1316,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
           <div className="price-total-line"><strong>Total TTC</strong><strong>{formatEuro(quote.totals.travelerTotalCents / 100)}</strong></div>
         </> : <p role="status">Calcul du prix TTC…</p>}
       </div>
-      {quoteError && <p className="wizard-error" role="alert">{quoteError}</p>}
+      {quoteError && <ErrorSnackbar>{quoteError}</ErrorSnackbar>}
       <button className="button-dark full-button" type="submit" disabled={!quote || Boolean(quoteError)}>Payer avec Stripe <Check size={17} /></button>
       <p className="form-note">Votre réservation sera enregistrée uniquement après confirmation du paiement.</p>
     </form>

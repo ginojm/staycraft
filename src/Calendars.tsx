@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
 import { ArrowLeft, Home, RefreshCw } from 'lucide-react'
 import { apiRequest } from './api'
@@ -37,10 +38,10 @@ export default function Calendars({ token, onClose }: { token: string; onClose: 
         {loading && <p>Chargement…</p>}
         {listings.map((listing) => <button className={`host-calendar-listing ${listing.id === selected?.id ? 'selected' : ''}`} key={listing.id} onClick={() => setSelectedId(listing.id)}><img src={photoUrl(listing.image, 180)} alt="" /><span><strong>{listing.title}</strong><small>{listing.location}</small></span><i>{listing.status === 'paused' ? 'En pause' : 'En ligne'}</i></button>)}
         {!loading && !listings.length && !error && <p>Aucun logement disponible.</p>}
-        {!loading && error && <p role="alert">Chargement impossible. Réessayez avec « Actualiser ».</p>}
+        {!loading && error && <ErrorSnackbar>Chargement impossible. Réessayez avec « Actualiser ».</ErrorSnackbar>}
       </aside>
       <section className="host-calendar-content">
-        {error && <p className="wizard-error" role="alert">{error}</p>}
+        {error && <ErrorSnackbar>{error}</ErrorSnackbar>}
         {selected ? <ChannelManager token={token} listings={listings} selectedId={selected.id} bookings={reservations} refreshRevision={refreshRevision} /> : <div className="empty-state"><span className="empty-icon">⌂</span><h3>{error ? 'Calendrier indisponible' : 'Sélectionnez un logement'}</h3><p>{error ? 'Actualisez pour réessayer.' : 'Choisissez une annonce pour afficher ses disponibilités.'}</p></div>}
       </section>
     </main>

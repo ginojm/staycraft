@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import ListingTypesSettings from './ListingTypesSettings'
 import { useEffect, useState } from 'react'
 import { ArrowRight, Database, Home, RefreshCw, Users } from 'lucide-react'
@@ -64,7 +65,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
       {page === 'listings' && <ListingTypesSettings token={token} />}
       {(page === 'admin' || page === 'listings') && <>
       <div className="settings-heading"><div><p className="settings-kicker">ADMINISTRATION DU PROJET</p><h1>{page === 'admin' ? 'Administration' : 'Logements'}</h1><p>{page === 'admin' ? 'Gérez les utilisateurs de votre projet.' : 'Consultez les logements, leurs hôtes et leur statut.'}</p></div><button className="settings-refresh" onClick={() => void load()} disabled={loading}><RefreshCw size={16} /> Actualiser</button></div>
-      {error && <p className="wizard-error" role="alert">{error}</p>}
+      {error && <ErrorSnackbar>{error}</ErrorSnackbar>}
       {loading ? <p role="status">Chargement des données…</p> : <>
         {page === 'admin' ? <section className="settings-stats" aria-label="Résumé des utilisateurs"><article><Users size={20} /><div><strong>{users.length}</strong><span>Utilisateurs</span></div></article></section> : <section className="settings-stats" aria-label="Résumé des logements"><article><Home size={20} /><div><strong>{listings.length}</strong><span>Logements</span></div></article><article><Database size={20} /><div><strong>{listings.filter((listing) => listing.status === 'published').length}</strong><span>Annonces en ligne</span></div></article></section>}
         {page === 'admin' && <section className="settings-section"><div className="settings-section-heading"><div><h2>Utilisateurs</h2><p>Comptes enregistrés et statut d’accès.</p></div><span>{users.length} compte{users.length > 1 ? 's' : ''}</span></div><div className="settings-table-wrap"><table className="settings-table"><thead><tr><th>Utilisateur</th><th>E-mail</th><th>Statut</th><th>Action</th></tr></thead><tbody>{users.map((user) => <tr key={user.id}><td><span className="settings-user"><span className="settings-user-avatar">{user.avatarUrl ? <img src={user.avatarUrl} alt="" /> : user.name.slice(0, 1).toUpperCase()}</span><span><strong>{user.name}</strong><small>Inscrit le {new Date(user.createdAt).toLocaleDateString('fr-FR')}</small></span></span></td><td>{user.email}</td><td><span className={`account-status ${user.active ? 'active' : 'inactive'}`}>{user.active ? 'Actif' : 'Désactivé'}</span></td><td><button className="settings-status-button" onClick={() => void toggleUser(user)}>{user.active ? 'Désactiver' : 'Activer'}</button></td></tr>)}</tbody></table></div></section>}

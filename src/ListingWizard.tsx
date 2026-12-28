@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import ListingTypeSelect from './ListingTypeSelect'
 import { useState, type FormEvent } from 'react'
 import { ArrowRight, Check, Home, MapPin, Image, FileText, Wallet, X } from 'lucide-react'
@@ -67,7 +68,7 @@ export default function ListingWizard({ onClose, onPublish, toast, initialDraft,
           {step === 2 && <><h2>Faites une belle première impression</h2><label>Photo de couverture (URL)<input autoFocus type="url" value={draft.image} onChange={(e) => update('image', e.target.value)} placeholder="https://…" maxLength={2048} /></label>{/^https?:\/\//.test(draft.image) && <img className="wizard-cover" src={draft.image} alt="Aperçu de votre logement" />}<label>Description<textarea rows={5} value={draft.description} onChange={(e) => update('description', e.target.value)} maxLength={5000} placeholder="Parlez du logement, de son ambiance et de ce que les voyageurs apprécieront…" /></label><small>{draft.description.length} / 5 000 caractères</small></>}
           {step === 3 && <><h2>Tarifs et frais supplémentaires</h2><label>Prix standard par nuit (€)<input autoFocus className="wizard-price" type="number" min={1} max={10000} step="0.01" value={draft.price} onChange={(e) => update('price', e.target.value)} placeholder="120" /></label><p className="wizard-hint">Le prix standard est la base utilisée par le moteur tarifaire.</p><ListingDraftExtras draft={draft} onChange={setDraft} /></>}
           {step === 4 && <><h2>Votre annonce est prête</h2><article className="wizard-preview"><img className="wizard-cover" src={draft.image} alt={draft.title} /><span className="wizard-eyebrow">{draft.category}</span><h3>{draft.title}</h3><p>{draft.city}, {draft.country}</p><strong>{Number(draft.price).toLocaleString('fr-FR')} € <small>/ nuit</small></strong><p className="wizard-description">{draft.description}</p></article><p className="wizard-hint">Votre logement sera masqué jusqu’à sa validation par un superhôte.</p></>}
-          {error && <p className="wizard-error" role="alert">{error}</p>}
+          {error && <ErrorSnackbar>{error}</ErrorSnackbar>}
           {step === 4 && <p>Frais : ménage {Number(draft.cleaningFee).toLocaleString('fr-FR')} € · linge {Number(draft.linenFee).toLocaleString('fr-FR')} €. Prestations : {draft.additionalServices.length}.</p>}
         </section>
       </main>

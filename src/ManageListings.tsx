@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
 import { ArrowRight, Home, Pencil, Pause, Play, Trash2 } from 'lucide-react'
 import { apiRequest } from './api'
@@ -43,7 +44,7 @@ export default function ManageListings({ token, onClose, onCreate, admin = false
   return <div className="listing-wizard">
     <header className="listing-wizard-header"><span className="listing-wizard-brand"><Home size={25} /> Gérer les annonces</span><button className="wizard-exit" disabled={busy} onClick={onClose}>Retour au site</button></header>
     <main className="manage-listings-main">
-      {error && <p className="wizard-error" role="alert">{error}</p>}{notice && <p className="manage-notice" role="status">{notice}</p>}
+      {error && <ErrorSnackbar>{error}</ErrorSnackbar>}{notice && <p className="manage-notice" role="status">{notice}</p>}
       <div className="manage-toolbar"><div><h1>Toutes les annonces</h1><p>{listings.length} logement{listings.length > 1 ? 's' : ''} · Espace superhôte</p></div><button className="button-dark" onClick={onCreate}>Créer une annonce <ArrowRight size={16} /></button></div>
       <input className="manage-search" type="search" aria-label="Rechercher une annonce" placeholder="Rechercher un logement ou une ville…" value={search} onChange={(event) => setSearch(event.target.value)} />
       {loading ? <p role="status">Chargement des annonces…</p> : <div className="manage-listings-grid">{visibleListings.map((listing) => <article className="manage-listing-card" key={listing.id}>
