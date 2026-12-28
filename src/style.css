@@ -224,7 +224,72 @@ main { flex: 1; width: 100%; }
 .settings-sidebar button[aria-current="page"] { background: #f5eedf; color: #75561d; border-radius: 10px; }
 .payouts-panel { min-width: 0; }
 .payouts-panel p { line-height: 1.6; }
-.pricing-engine-panel { display: grid; gap: 20px; }
+.pricing-engine-panel { display: grid; grid-template-columns: minmax(0, 1fr); min-width: 0; gap: 20px; }
+.lease-documents-card { min-width: 0; max-width: 100%; container-type: inline-size; }
+.lease-documents-card .pricing-table { max-width: 100%; overflow: visible; }
+.lease-documents-card table { table-layout: fixed; }
+.lease-documents-card .pricing-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; word-break: normal; vertical-align: top; }
+.billing-settings-panel > .pricing-card { min-width: 0; max-width: 100%; }
+.lease-validation-icons { display: flex; flex-wrap: wrap; gap: 6px; }
+.lease-validation-edit { padding: 5px; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
+.lease-validation-edit:hover { border-color: #222; background: #f7f7f7; }
+.lease-status-icon { display: inline-flex; align-items: center; justify-content: center; width: 30px; height: 30px; border-radius: 50%; background: #f4f4f4; color: #717171; }
+.lease-status-icon--pending { color: #8a5a10; background: #fff5df; }
+.lease-status-icon--validated { color: #216647; background: #edf6f1; }
+.lease-status-icon--rejected { color: #a32424; background: #fff0ef; }
+.billing-settings-panel .pricing-table { min-width: 0; max-width: 100%; overflow: visible; }
+.billing-settings-panel .pricing-table table { width: 100%; table-layout: fixed; }
+.billing-settings-panel .pricing-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; word-break: normal; vertical-align: top; }
+.billing-settings-panel .pricing-table :is(button, .button-dark, .button-danger) { max-width: 100%; white-space: normal; }
+.lease-documents-card th:nth-child(1) { width: 28%; }
+.lease-documents-card th:nth-child(2) { width: 21%; }
+.lease-documents-card th:nth-child(3) { width: 31%; }
+.lease-documents-card th:nth-child(4) { width: 20%; }
+.lease-documents-card .attachment-list { min-width: 0; width: 100%; margin-top: 0; }
+.lease-documents-card .attachment-card { width: 100%; }
+.lease-documents-card .attachment-caption strong { white-space: normal; overflow-wrap: anywhere; }
+.lease-documents-card .button-dark { max-width: 100%; white-space: normal; }
+@container (max-width: 720px) {
+  .lease-documents-card .pricing-table table,
+  .lease-documents-card tbody { display: block; width: 100%; }
+  .lease-documents-card thead { position: absolute; width: 1px; height: 1px; padding: 0; clip-path: inset(50%); overflow: hidden; }
+  .lease-documents-card tr { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 16px; padding: 18px 0; border-bottom: 1px solid var(--line); }
+  .lease-documents-card td { display: block; min-width: 0; padding: 0; border: 0; }
+  .lease-documents-card td::before { content: attr(data-label); display: block; margin-bottom: 8px; font-size: 12px; font-weight: 700; }
+  .lease-documents-card .attachment-card { max-width: 300px; }
+}
+@container (max-width: 420px) {
+  .lease-documents-card tr { grid-template-columns: minmax(0, 1fr); }
+}
+.tax-rules-panel { width: 100%; max-width: 100%; }
+.tax-rules-panel .pricing-card { min-width: 0; max-width: 100%; }
+.tax-rules-panel .pricing-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); align-items: end; }
+.tax-rules-panel .pricing-fields > label { min-width: 0; }
+.tax-rules-panel .pricing-fields :is(input, select, textarea) { width: 100%; max-width: 100%; min-width: 0; }
+.tax-rules-panel .pricing-fields > :is(p, .pricing-warning) { grid-column: 1 / -1; margin: 0; overflow-wrap: anywhere; }
+.tax-rules-panel .pricing-fields > button { max-width: 100%; white-space: normal; }
+.tax-rules-panel .pricing-table { min-width: 0; max-width: 100%; overflow-x: auto; }
+.tax-rules-panel .pricing-table table { table-layout: fixed; }
+.tax-rules-panel .pricing-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; vertical-align: top; }
+.tax-rules-panel .tax-rule-actions { min-width: 0; }
+.tax-control-period { margin-bottom: 12px; }
+.tax-control-period:last-child { margin-bottom: 0; }
+.tax-control-period strong { font-weight: 700; }
+.tax-control-status { display: inline-flex; margin-left: 6px; vertical-align: middle; color: #216647; }
+.tax-control-period small { display: block; margin-top: 4px; color: var(--muted); }
+.tax-rules-panel .tax-rule-actions button { max-width: 100%; white-space: normal; }
+@media (max-width: 1000px) {
+  .tax-rules-panel .pricing-table table { min-width: 760px; }
+}
+@media (max-width: 700px) {
+  .settings-workspace { grid-template-columns: minmax(0, 1fr); }
+  .settings-workspace > .settings-sidebar { border-right: 0; border-bottom: 1px solid var(--line); min-width: 0; }
+  .settings-workspace .settings-navigation-list { flex-direction: row; overflow-x: auto; }
+  .settings-workspace .settings-navigation-list li { flex-shrink: 0; }
+  .settings-workspace .settings-navigation-list button { white-space: nowrap; }
+  .settings-page-content { padding: 18px 12px 28px; }
+  .tax-rules-panel .pricing-card { padding: 16px; }
+}
 .pricing-tabs { display: flex; flex-wrap: wrap; gap: 8px; border-bottom: 1px solid var(--line); padding-bottom: 10px; }
 .pricing-tabs button { display: inline-flex; align-items: center; gap: 7px; border: 0; border-radius: 999px; background: transparent; padding: 10px 13px; color: var(--muted); cursor: pointer; }
 .pricing-tabs button[aria-current="page"] { background: var(--ink); color: white; }

@@ -23,7 +23,7 @@ export function registerTaxAdmin(app,auth,admin,route) {
       const coverage=fiscalCoverage(applicable,item,`${year}-01-01`,`${year}-12-31`)
       if(coverage.gaps.length)anomalies.push('Périodes sans tarif validé.')
       if(coverage.conflicts.length)anomalies.push('Tarifs validés concurrents.')
-      return {id:item.id,title:item.title,commune:item.commune||item.city,codeInsee:item.code_insee,classification:item.accommodation_category==='palace'?'palace':String(item.stars??0),enabled:!!item.enabled,rules:applicable.map(({id,valid_from,valid_to,status})=>({id,valid_from,valid_to,status})),...coverage,anomalies}
+      return {id:item.id,hasTaxProfile:!!item.listing_id,title:item.title,commune:item.commune||item.city,codeInsee:item.code_insee,classification:item.accommodation_category==='palace'?'palace':String(item.stars??0),enabled:!!item.enabled,rules:applicable.map(({id,valid_from,valid_to,status})=>({id,valid_from,valid_to,status})),...coverage,anomalies}
     })
     res.json({year,listings:control})
   }))

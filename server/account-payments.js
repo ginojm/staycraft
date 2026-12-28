@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { pool } from './db.js'
 import { enableStripePayments, stripeMode } from './config.js'
 import { encryptPaymentData } from './secure-payment-data.js'
+import { syncLeaseValidations } from './lease-validation.js'
 
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
 
@@ -110,6 +111,7 @@ export function registerAccountPaymentRoutes(app, auth, route, getStripe) {
         (user_id,holder_name,iban_ciphertext,bic_ciphertext,iban_last4,bic_last4,bank_country,is_default)
         VALUES ($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`, [req.userId, data.holderName, encryptPaymentData(iban), encryptPaymentData(data.bic), iban.slice(-4), data.bic.slice(-4), data.bankCountry, active.rowCount === 0])
       await client.query('COMMIT')
+      await syncLeaseValidations(req.userId)
       res.status(201).json({ bankAccount: payoutMethodFromRow(result.rows[0]) })
     } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
   }))
@@ -125,6 +127,7 @@ export function registerAccountPaymentRoutes(app, auth, route, getStripe) {
   app.delete('/api/account/payout-methods/:methodId', auth, route(async (req, res) => {
     const result = await pool.query("UPDATE account_payout_methods SET status='detached',is_default=false,updated_at=now() WHERE id=$1 AND user_id=$2 AND status='active' RETURNING id", [req.params.methodId, req.userId])
     if (!result.rowCount) return res.status(404).json({ error: 'Compte bancaire introuvable.' })
+    await syncLeaseValidations(req.userId)
     res.status(204).end()
   }))
 

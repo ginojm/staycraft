@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { pool } from './db.js'
 import { attachmentsSchema, prepareAttachments } from './attachments.js'
 import { entitySnapshot, registerLegalEntityRoutes } from './legal-entities.js'
+import { syncLeaseValidations } from './lease-validation.js'
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
 const leaseInput = z.object({ listingId: z.string().uuid(), contractReference: z.string().trim().min(1).max(160), signedOn: date.nullable().optional(), startsOn: date, endsOn: date.nullable().optional(), variableRentBps: z.number().int().min(0).max(10000), rentBase: z.enum(['lodging_excluding_vat', 'lodging_including_vat', 'operating_revenue_excluding_vat', 'operating_revenue_including_vat']), notes: z.string().trim().max(5000).default('') })
@@ -17,6 +18,7 @@ function invoiceNumber(prefix, sequence) { return `${prefix}-${new Date().getUTC
 export function registerBillingRoutes(app, auth, admin, route) {
   registerLegalEntityRoutes(app, auth, admin, route)
   app.get('/api/admin/billing/overview', auth, admin, route(async (_req, res) => {
+    await syncLeaseValidations()
     const [entity, versions, leases, invoices, statements, reservations] = await Promise.all([
       currentEntity(),
       pool.query('SELECT * FROM billing_legal_entity_versions ORDER BY valid_from DESC, version_no DESC LIMIT 50'),
