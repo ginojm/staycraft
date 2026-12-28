@@ -1,4 +1,4 @@
-import { selectTouristTaxRule } from './tourist-tax.js'
+import { selectTouristTaxRule, fiscalDateColumns } from './tourist-tax.js'
 const DAY_MS = 86_400_000
 
 export const DEFAULT_COMMISSION_BASES = Object.freeze({
@@ -186,13 +186,8 @@ export async function calculatePricingQuote(client, input) {
   let taxRule = null
   let taxRules
   if (taxProfile?.enabled) {
-    if (taxProfile.tax_rule_id) {
-      const result = await client.query("SELECT * FROM tourist_tax_rules WHERE id = $1 AND status = 'validated' AND valid_from <= $2::date AND (valid_to IS NULL OR valid_to >= $2::date)", [taxProfile.tax_rule_id, input.checkIn])
-      taxRule = result.rows[0]
-    } else {
-      const result = await client.query("SELECT *, valid_from::text, valid_to::text FROM tourist_tax_rules WHERE status = 'validated' AND country_code = $1 AND valid_from < $3::date AND (valid_to IS NULL OR valid_to >= $2::date)", [taxProfile.country_code, input.checkIn, input.checkOut])
-      taxRules = result.rows
-    }
+    const result = await client.query(`SELECT t.*, ${fiscalDateColumns('t')} FROM tourist_tax_rules t WHERE t.status = 'validated' AND t.country_code = $1 AND t.valid_from < $3::date AND (t.valid_to IS NULL OR t.valid_to >= $2::date) AND ($4::uuid IS NULL OR t.id=$4::uuid)`, [taxProfile.country_code, input.checkIn, input.checkOut, taxProfile.tax_rule_id || null])
+    taxRules = result.rows
   }
   const availableIds = new Set([...addons.rows, ...services.rows].map((row) => String(row.id)))
   if (input.requestedAddons.some((item) => !availableIds.has(String(item.id)))) throw Object.assign(new Error('Une option sélectionnée n’est plus disponible.'), { statusCode: 400 })

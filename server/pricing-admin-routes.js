@@ -1,6 +1,9 @@
 import { z } from 'zod'
 import { pool } from './db.js'
 import { calculatePricingQuote } from './pricing-engine.js'
+import { fiscalDateColumns } from './tourist-tax.js'
+import { resolveTaxGeography } from './tax-geography.js'
+import { registerTaxAdmin } from './tax-admin.js'
 
 const policySchema = z.object({
   scope: z.enum(['host', 'listing']),
@@ -17,23 +20,13 @@ const policySchema = z.object({
   enabled: z.boolean().default(true),
 }).strict()
 
-const taxRuleSchema = z.object({
-  countryCode: z.string().length(2).default('FR'), region: z.string().trim().max(120).nullable().optional(),
-  department: z.string().trim().max(120).nullable().optional(), commune: z.string().trim().max(120).nullable().optional(),
-  codeInsee: z.string().trim().max(20).nullable().optional(), beneficiary: z.string().trim().min(1).max(120),
-  accommodationCategory: z.string().trim().max(120).nullable().optional(), stars: z.number().int().min(0).max(5).nullable().optional(),
-  unclassified: z.boolean().nullable().optional(), amountCentsPerPersonNight: z.number().int().min(0).nullable().optional(),
-  percentBps: z.number().int().min(0).max(10000).nullable().optional(), capCentsPerPersonNight: z.number().int().min(0).nullable().optional(),
-  validFrom: z.iso.date(), validTo: z.iso.date().nullable().optional(), sourceUrl: z.string().url().max(2048).nullable().optional(),
-  status: z.enum(['draft', 'validated', 'retired']).default('draft'),
-}).strict()
-
 const simulationSchema = z.object({
   listingId: z.string().uuid(), checkIn: z.iso.date(), checkOut: z.iso.date(), guests: z.number().int().min(1).max(32),
   requestedAddons: z.array(z.object({ id: z.string().uuid(), quantity: z.number().int().min(1).max(12) })).max(25).default([]),
 })
 
 export function registerPricingAdminRoutes(app, auth, admin, route) {
+  registerTaxAdmin(app, auth, admin, route)
   const serviceSchema = z.object({
     code: z.string().trim().min(1).max(50),
     name: z.string().trim().min(1).max(120),
@@ -79,15 +72,15 @@ export function registerPricingAdminRoutes(app, auth, admin, route) {
     if (!await ownedListing(req, res)) return
     const listing = (await pool.query('SELECT city FROM listings WHERE id=$1', [req.params.listingId])).rows[0]
     const profile = (await pool.query('SELECT * FROM listing_tax_profiles WHERE listing_id=$1', [req.params.listingId])).rows[0] || null
-    const rules = await pool.query('SELECT t.*, t.valid_from::text, t.valid_to::text FROM tourist_tax_rules t ORDER BY t.valid_from DESC')
+    const rules = await pool.query(`SELECT t.*, ${fiscalDateColumns('t')} FROM tourist_tax_rules t ORDER BY t.valid_from DESC`)
     res.json({ profile, commune: listing.city, rules: rules.rows })
   }))
   app.patch('/api/listings/:listingId/pricing/taxes', auth, route(async (req, res) => {
     if (!await ownedListing(req, res)) return
-    const data = z.object({ commune: z.string().trim().min(1).max(120), codeInsee: z.string().trim().max(20).default(''), classification: z.enum(['0','1','2','3','4','5','palace']), enabled: z.boolean() }).strict().parse(req.body)
-    const result = await pool.query(`INSERT INTO listing_tax_profiles (listing_id,country_code,commune,code_insee,accommodation_category,stars,enabled,updated_by)
-      VALUES ($1,'FR',$2,NULLIF($3,''),$4,$5,$6,$7) ON CONFLICT (listing_id) DO UPDATE SET country_code='FR',commune=EXCLUDED.commune,code_insee=EXCLUDED.code_insee,accommodation_category=EXCLUDED.accommodation_category,stars=EXCLUDED.stars,enabled=EXCLUDED.enabled,tax_rule_id=NULL,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING *`,
-      [req.params.listingId, data.commune, data.codeInsee, data.classification === 'palace' ? 'palace' : 'meuble', data.classification === 'palace' ? null : Number(data.classification), data.enabled, req.userId])
+    const data = resolveTaxGeography(z.object({ commune: z.string().trim().min(1).max(120), codeInsee: z.string().trim().max(20).default(''), classification: z.enum(['0','1','2','3','4','5','palace']), enabled: z.boolean() }).strict().parse(req.body))
+    const result = await pool.query(`INSERT INTO listing_tax_profiles (listing_id,country_code,commune,code_insee,accommodation_category,stars,enabled,updated_by,department,region)
+      VALUES ($1,'FR',$2,NULLIF($3,''),$4,$5,$6,$7,$8,$9) ON CONFLICT (listing_id) DO UPDATE SET country_code='FR',department=EXCLUDED.department,region=EXCLUDED.region,commune=EXCLUDED.commune,code_insee=EXCLUDED.code_insee,accommodation_category=EXCLUDED.accommodation_category,stars=EXCLUDED.stars,enabled=EXCLUDED.enabled,tax_rule_id=NULL,updated_by=EXCLUDED.updated_by,updated_at=now() RETURNING *`,
+      [req.params.listingId, data.commune, data.codeInsee, data.classification === 'palace' ? 'palace' : 'meuble', data.classification === 'palace' ? null : Number(data.classification), data.enabled, req.userId, data.department, data.region])
     res.json({ profile: result.rows[0] })
   }))
   app.patch('/api/listings/:listingId/pricing/base', auth, route(async (req, res) => {
@@ -170,7 +163,7 @@ export function registerPricingAdminRoutes(app, auth, admin, route) {
     const [settings, policies, taxRules, history, listings, hosts] = await Promise.all([
       pool.query('SELECT * FROM pricing_platform_settings WHERE id=true'),
       pool.query(`SELECT p.*, u.full_name AS host_name, l.title AS listing_title FROM pricing_commission_policies p LEFT JOIN users u ON u.id=p.scope_id AND p.scope='host' LEFT JOIN listings l ON l.id=p.scope_id AND p.scope='listing' ORDER BY p.enabled DESC, p.valid_from DESC`),
-      pool.query('SELECT * FROM tourist_tax_rules ORDER BY valid_from DESC, created_at DESC'),
+      pool.query(`SELECT t.*, ${fiscalDateColumns('t')} FROM tourist_tax_rules t ORDER BY t.valid_from DESC, t.created_at DESC`),
       pool.query('SELECT h.*, u.full_name AS administrator_name FROM pricing_configuration_history h LEFT JOIN users u ON u.id=h.changed_by ORDER BY h.changed_at DESC LIMIT 100'),
       pool.query("SELECT id, title, host_id, price_per_night, cleaning_fee, city, region, country, status FROM listings WHERE status <> 'archived' ORDER BY title"),
       pool.query("SELECT id, full_name, email FROM users WHERE role IN ('user','superhost','admin') AND is_active ORDER BY full_name"),
@@ -204,35 +197,6 @@ export function registerPricingAdminRoutes(app, auth, admin, route) {
       await client.query('COMMIT')
       res.json({ policy: result.rows[0] })
     } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
-  }))
-
-  app.post('/api/admin/pricing/tax-rules', auth, admin, route(async (req, res) => {
-    const data = taxRuleSchema.parse(req.body)
-    if (data.amountCentsPerPersonNight == null && data.percentBps == null) return res.status(400).json({ error: 'Une taxe doit avoir un montant ou un pourcentage.' })
-    if (!data.sourceUrl || !data.commune) return res.status(400).json({ error: 'Commune et source officielle obligatoires.' })
-    if (data.unclassified && (data.percentBps < 100 || data.percentBps > 500 || data.capCentsPerPersonNight == null)) return res.status(400).json({ error: 'Pour un hébergement non classé, renseignez le taux officiel de 1 à 5 % et son plafond.' })
-    const result = await pool.query(`INSERT INTO tourist_tax_rules
-      (country_code, region, department, commune, code_insee, beneficiary, accommodation_category, stars, unclassified, amount_cents_per_person_night, percent_bps, cap_cents_per_person_night, valid_from, valid_to, source_url, status, created_by)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING *`, [data.countryCode, data.region ?? null, data.department ?? null, data.commune ?? null, data.codeInsee ?? null, data.beneficiary, data.accommodationCategory ?? null, data.stars ?? null, data.unclassified ?? null, data.amountCentsPerPersonNight ?? null, data.percentBps ?? null, data.capCentsPerPersonNight ?? null, data.validFrom, data.validTo ?? null, data.sourceUrl ?? null, data.status, req.userId])
-    await pool.query(`INSERT INTO pricing_configuration_history (entity_type, entity_id, changed_by, after_state) VALUES ('tax_rule',$1,$2,$3::jsonb)`, [result.rows[0].id, req.userId, JSON.stringify(result.rows[0])])
-    res.status(201).json({ taxRule: result.rows[0] })
-  }))
-
-  app.patch('/api/admin/pricing/tax-rules/:ruleId', auth, admin, route(async (req, res) => {
-    const data = taxRuleSchema.partial().parse(req.body)
-    const existing = (await pool.query('SELECT * FROM tourist_tax_rules WHERE id=$1', [req.params.ruleId])).rows[0]
-    if (!existing) return res.status(404).json({ error: 'Règle fiscale introuvable.' })
-    if (existing.status !== 'draft') return res.status(409).json({ error: 'Un tarif validé est conservé pour l’historique. Créez une nouvelle période.' })
-    if (data.status === 'validated' && !(data.sourceUrl || existing.source_url)) return res.status(400).json({ error: 'Source officielle obligatoire avant validation.' })
-    const columns = { country_code: data.countryCode, region: data.region, department: data.department, commune: data.commune, code_insee: data.codeInsee, beneficiary: data.beneficiary, accommodation_category: data.accommodationCategory, stars: data.stars, unclassified: data.unclassified, amount_cents_per_person_night: data.amountCentsPerPersonNight, percent_bps: data.percentBps, cap_cents_per_person_night: data.capCentsPerPersonNight, valid_from: data.validFrom, valid_to: data.validTo, source_url: data.sourceUrl, status: data.status }
-    const updates = Object.entries(columns).filter(([, value]) => value !== undefined)
-    if (!updates.length) return res.status(400).json({ error: 'Aucune modification.' })
-    const values = [req.params.ruleId]
-    const clauses = updates.map(([column, value], index) => { values.push(value); return `${column}=$${index + 2}` })
-    const result = await pool.query(`UPDATE tourist_tax_rules SET ${clauses.join(', ')} WHERE id=$1 AND status='draft' RETURNING *`, values)
-    if (!result.rows[0]) return res.status(404).json({ error: 'Règle fiscale introuvable.' })
-    await pool.query(`INSERT INTO pricing_configuration_history (entity_type, entity_id, changed_by, after_state) VALUES ('tax_rule',$1,$2,$3::jsonb)`, [req.params.ruleId, req.userId, JSON.stringify(result.rows[0])])
-    res.json({ taxRule: result.rows[0] })
   }))
 
   app.post('/api/admin/pricing/simulate', auth, admin, route(async (req, res) => {

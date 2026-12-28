@@ -2,6 +2,7 @@ import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { randomUUID } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
+import { readFile } from 'node:fs/promises'
 import pg from 'pg'
 import jwt from 'jsonwebtoken'
 
@@ -29,7 +30,7 @@ test('tax profiles are owner-isolated and validated commune/classification defau
     assert.equal((await request(`/listings/${listing}/pricing/taxes`, owner, 'PATCH', profile)).status, 200)
     const quoteInput = { listingId: listing, checkIn: '2030-01-10', checkOut: '2030-01-14', guests: 2, taxableGuests: 2 }
     assert.equal((await request('/pricing/quote', owner, 'POST', quoteInput)).status, 422)
-    const rule = { countryCode: 'FR', commune: 'Fort-de-France', beneficiary: 'Test only', accommodationCategory: 'meuble', stars: 3, unclassified: false, amountCentsPerPersonNight: 200, validFrom: '2030-01-01', sourceUrl: 'https://example.test/isolated-test-only', status: 'draft' }
+    const rule = { countryCode: 'FR', commune: 'Fort-de-France', beneficiary: 'Test only', accommodationCategory: 'meuble', stars: 3, unclassified: false, amountCentsPerPersonNight: 200, validFrom: '2030-01-01', validTo: '2030-12-31', sourceUrl: 'https://example.test/isolated-test-only', status: 'draft' }
     assert.equal((await request('/admin/pricing/tax-rules', owner, 'POST', rule)).status, 403)
     const created = await request('/admin/pricing/tax-rules', superhost, 'POST', rule)
     assert.equal(created.status, 201)
@@ -46,6 +47,67 @@ test('tax profiles are owner-isolated and validated commune/classification defau
     const persisted = await (await request(`/listings/${listing}/pricing/taxes`, owner)).json()
     assert.equal(persisted.profile.stars, 3)
     assert.equal(persisted.profile.commune, 'Fort-de-France')
+    assert.equal(persisted.profile.code_insee, '97209')
+    const wrongGeo = await request(`/listings/${listing}/pricing/taxes`, owner, 'PATCH', { ...profile, codeInsee: '97200' })
+    assert.equal(wrongGeo.status, 400)
+    // Future year: no automatic extension of the current rule.
+    assert.equal((await request('/pricing/quote', stranger, 'POST', { ...quoteInput, checkIn:'2031-01-01',checkOut:'2031-01-02' })).status,422)
+    const following = await request('/admin/pricing/tax-rules', superhost, 'POST', { ...rule,validFrom:'2031-01-01',validTo:'2031-12-31',amountCentsPerPersonNight:300,status:'validated' })
+    assert.equal(following.status,201)
+    const yearBoundary = await request('/pricing/quote', stranger, 'POST', {...quoteInput,checkIn:'2030-12-31',checkOut:'2031-01-02'})
+    assert.equal(yearBoundary.status,200)
+    assert.equal((await yearBoundary.json()).totals.touristTaxCents,1000)
+    const conflict = await request('/admin/pricing/tax-rules', superhost, 'POST', {...rule,validFrom:'2030-06-01',status:'validated'})
+    assert.equal(conflict.status,409)
+    const single = await request('/admin/pricing/tax-rules', superhost, 'POST', {...rule,validFrom:'2032-01-01',validTo:'2032-01-01',status:'validated'})
+    assert.equal(single.status,201)
+    assert.equal((await single.json()).warnings.length,1)
+    assert.equal((await request('/pricing/quote',stranger,'POST',{...quoteInput,checkIn:'2032-01-01',checkOut:'2032-01-02'})).status,200)
+    assert.equal((await request('/pricing/quote',stranger,'POST',{...quoteInput,checkIn:'2032-01-01',checkOut:'2032-01-03'})).status,422)
+    assert.equal((await request('/admin/pricing/tax-rules',superhost,'POST',{...rule,validFrom:'2033-01-01',validTo:null,status:'validated'})).status,400)
+    const open = await request('/admin/pricing/tax-rules',superhost,'POST',{...rule,validFrom:'2033-01-01',validTo:null,openEndedReason:'TEST ONLY - fictional open-ended source',status:'validated'})
+    assert.equal(open.status,201)
+    assert.equal((await request('/pricing/quote',stranger,'POST',{...quoteInput,checkIn:'2035-01-01',checkOut:'2035-01-02'})).status,200)
+    // Explicitly pinned rules must not bypass the validity of later nights.
+    await pool.query('UPDATE listing_tax_profiles SET tax_rule_id=$1 WHERE listing_id=$2',[taxRule.id,listing])
+    assert.equal((await request('/pricing/quote',stranger,'POST',{...quoteInput,checkIn:'2030-12-31',checkOut:'2031-01-02'})).status,422)
+    await pool.query('UPDATE listing_tax_profiles SET tax_rule_id=NULL WHERE listing_id=$1',[listing])
+    // The correction procedure repairs a proven postal-code error, not another
+    // valid INSEE code. It leaves all regulatory periods unchanged.
+    const periods=(await pool.query('SELECT id,valid_from::text,valid_to::text FROM tourist_tax_rules ORDER BY id')).rows
+    await pool.query("UPDATE listing_tax_profiles SET code_insee='97200' WHERE listing_id=$1",[listing])
+    assert.equal((await request('/pricing/quote',stranger,'POST',quoteInput)).status,422)
+    const repair=await readFile(new URL('./migrations/044_tax_geography_correction.sql',import.meta.url),'utf8')
+    await pool.query(repair)
+    assert.equal((await pool.query('SELECT code_insee FROM listing_tax_profiles WHERE listing_id=$1',[listing])).rows[0].code_insee,'97209')
+    assert.deepEqual((await pool.query('SELECT id,valid_from::text,valid_to::text FROM tourist_tax_rules ORDER BY id')).rows,periods)
+    await pool.query("UPDATE listing_tax_profiles SET code_insee='97213' WHERE listing_id=$1",[listing])
+    await pool.query(repair)
+    assert.equal((await pool.query('SELECT code_insee FROM listing_tax_profiles WHERE listing_id=$1',[listing])).rows[0].code_insee,'97213')
+    await pool.query("UPDATE listing_tax_profiles SET code_insee='97234' WHERE listing_id=$1",[listing])
+    await pool.query(repair)
+    assert.equal((await pool.query('SELECT code_insee FROM listing_tax_profiles WHERE listing_id=$1',[listing])).rows[0].code_insee,'97234')
+    await request(`/listings/${listing}/pricing/taxes`,owner,'PATCH',profile)
+    const control=await request('/admin/pricing/tax-control?year=2032',superhost)
+    assert.equal(control.status,200)
+    const report=(await control.json()).listings.find((item)=>item.id===listing)
+    assert.ok(report.anomalies.includes('Périodes sans tarif validé.'))
+    assert.deepEqual(report.gaps,[{from:'2032-01-02',until:'2032-12-31'}])
+    // Unclassified rates use the same canonical geography and nightly periods.
+    await request(`/listings/${listing}/pricing/taxes`,owner,'PATCH',{...profile,classification:'0'})
+    const proportional=await request('/admin/pricing/tax-rules',superhost,'POST',{...rule,stars:0,unclassified:true,amountCentsPerPersonNight:null,percentBps:500,capCentsPerPersonNight:200,status:'validated'})
+    assert.equal(proportional.status,201)
+    const unclassified=await (await request('/pricing/quote',stranger,'POST',quoteInput)).json()
+    assert.equal(unclassified.totals.touristTaxCents,1600)
+    // Two administrators cannot concurrently validate overlapping periods.
+    const competing=[]
+    for(let i=0;i<2;i++){
+      const response=await request('/admin/pricing/tax-rules',superhost,'POST',{...rule,commune:'Le Lamentin',status:'draft'})
+      assert.equal(response.status,201)
+      competing.push((await response.json()).taxRule.id)
+    }
+    const validations=await Promise.all(competing.map((id)=>request(`/admin/pricing/tax-rules/${id}`,superhost,'PATCH',{status:'validated'})))
+    assert.deepEqual(validations.map((response)=>response.status).sort(),[200,409])
   } finally {
     if (api) await new Promise((resolve) => api.close(resolve))
     if (stop) await stop()
