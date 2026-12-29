@@ -17,10 +17,11 @@ export function registerPayouts(app, auth, admin, route) {
         SELECT ('reservation-' || r.id::text) AS id, r.listing_id AS "listingId",
                to_char(r.check_out, 'YYYY-MM-DD') AS date, r.total_amount::float8 AS amount,
                ('reservation-' || r.id::text) AS reference,
-               'Versement estimé après le séjour' AS note, 'scheduled' AS status, l.title
+               CASE WHEN r.status='completed' THEN 'Versement issu d’un séjour terminé' ELSE 'Versement estimé après le séjour' END AS note,
+               CASE WHEN r.status='completed' THEN 'paid' ELSE 'scheduled' END AS status, l.title
         FROM reservations r
         JOIN listings l ON l.id=r.listing_id
-        WHERE r.status='confirmed' AND r.check_out >= CURRENT_DATE AND l.status <> 'archived'
+        WHERE r.status IN ('confirmed','completed') AND l.status <> 'archived'
         ORDER BY date DESC`),
       pool.query("SELECT id, title FROM listings WHERE status <> 'archived' ORDER BY title"),
     ])

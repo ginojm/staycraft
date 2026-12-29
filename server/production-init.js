@@ -54,8 +54,8 @@ export async function initializeProduction(client, apply = false) {
       return { alreadyInitialized: true, simulated: !apply }
     }
     if (users.rowCount !== 12 || listings.rowCount !== 12 ||
-      users.rows.some((row, i) => row.id !== userIds[i] || row.email !== emails[i] || row.role !== 'user' || row.password_hash !== null || row.email_verified_at !== null) ||
-      listings.rows.some((row, i) => row.id !== listingIds[i] || row.host_id !== userIds[i] || row.status !== (i < 3 ? 'published' : 'archived'))) {
+      users.rows.some((row, i) => row.id !== userIds[i] || row.email !== emails[i] || row.role !== (i < 3 ? 'host' : 'user') || row.password_hash !== null || row.email_verified_at !== null) ||
+      listings.rows.some((row, i) => row.id !== listingIds[i] || row.host_id !== userIds[i] || row.status !== (i < 3 ? 'draft' : 'archived'))) {
       throw new Error('Unexpected users or listings: refusing production cleanup')
     }
     const pricingSettings = await client.query(`SELECT id, enabled, commission_model, traveler_rate_bps, host_rate_bps,
@@ -64,7 +64,11 @@ export async function initializeProduction(client, apply = false) {
     if (pricingSettings.rowCount !== 1 || !isInitialPricingPlatformSettings(pricingSettings.rows[0])) {
       throw new Error('Unexpected pricing platform configuration: refusing production cleanup')
     }
-    const tables = await client.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT IN ('schema_migrations','production_initialization','scheduled_message_runs','scheduled_message_worker_state','users','listings','listing_amenities','booking_addons','pricing_platform_settings')")
+    const invoiceSequence = await client.query('SELECT id,next_value FROM billing_invoice_sequences ORDER BY id')
+    if (invoiceSequence.rowCount !== 1 || invoiceSequence.rows[0].id !== true || Number(invoiceSequence.rows[0].next_value) !== 1) {
+      throw new Error('Unexpected billing invoice sequence: refusing production cleanup')
+    }
+    const tables = await client.query("SELECT tablename FROM pg_tables WHERE schemaname=current_schema() AND tablename NOT IN ('schema_migrations','production_initialization','scheduled_message_runs','scheduled_message_worker_state','users','listings','listing_amenities','booking_addons','pricing_platform_settings','billing_invoice_sequences')")
     for (const { tablename } of tables.rows) {
       const { rows } = await client.query(`SELECT count(*)::int AS count FROM "${tablename.replaceAll('"', '""')}"`)
       if (rows[0].count !== 0) throw new Error(`Unexpected business data in ${tablename}: refusing production cleanup`)

@@ -1,0 +1,146 @@
+/* Shared action styles. Keep calendar cells, switches and navigation geometry. */
+.tax-rule-actions { min-width: 240px; }
+.tax-rule-actions button { margin: 4px 8px 4px 0; }
+.tax-rule-action {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  min-height: 38px;
+  padding: 9px 14px;
+  border: 1px solid #b0b0b0;
+  border-radius: 8px;
+  background: #fff;
+  color: #222;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.4;
+}
+.tax-rule-action:hover:not(:disabled) { background: #f7f7f7; border-color: #222; }
+.tax-rule-action.tax-rule-add-period { width: 38px; height: 38px; min-height: 38px; padding: 0; flex-shrink: 0; }
+.tax-rule-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 999px;
+  background: #f2f2f2;
+  color: #555;
+  font-size: 12px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+.tax-rule-status--validated { background: #edf6f1; color: #216647; }
+.tax-rule-status svg, .tax-rule-action svg { flex-shrink: 0; }
+:root {
+  --action-ink: #222;
+  --action-hover: #000;
+  --action-border: #b0b0b0;
+  --action-radius: 8px;
+}
+
+button {
+  -webkit-tap-highlight-color: transparent;
+  touch-action: manipulation;
+  transition: background-color .15s ease, border-color .15s ease, color .15s ease, box-shadow .15s ease;
+}
+
+.button-dark, .search-submit, .payment-add-button, .tax-dark-button,
+.pricing-add-button, .payment-section .button-dark {
+  border: 1px solid var(--action-ink);
+  border-radius: var(--action-radius);
+  background: var(--action-ink);
+  color: #fff;
+  font-weight: 600;
+  font-size: 14px;
+  line-height: 1.4;
+  text-decoration: none;
+  text-align: center;
+  padding: 12px 20px;
+  min-height: 44px;
+}
+
+.button-dark:hover, .search-submit:hover, .payment-add-button:hover,
+.tax-dark-button:hover, .pricing-add-button:hover, .payment-section .button-dark:hover {
+  background: var(--action-hover);
+  border-color: var(--action-hover);
+  filter: none;
+  transform: none;
+}
+
+.filter-button, .settings-status-button, .equipment-edit-button,
+.host-drafts .draft-action-button, .draft-confirm-dialog .draft-action-button,
+.scheduled-card-actions button, .channel-actions button, .channel-block button,
+.manage-actions > button:not(.button-dark):not(.text-button),
+.revenue-heading button, .attachment-list button {
+  border: 1px solid var(--action-border);
+  border-radius: var(--action-radius);
+  background: #fff;
+  color: var(--action-ink);
+  font-weight: 600;
+}
+
+.filter-button:hover, .filter-button.filter-active,
+.settings-status-button:hover, .equipment-edit-button:hover,
+.host-drafts .draft-action-button:hover, .draft-confirm-dialog .draft-action-button:hover,
+.scheduled-card-actions button:hover, .channel-block button:hover,
+.manage-actions > button:not(.button-dark):not(.text-button):hover,
+.revenue-heading button:hover, .attachment-list button:hover {
+  border-color: var(--action-ink);
+  background: #f7f7f7;
+  color: var(--action-ink);
+  box-shadow: none;
+}
+
+.small-button { font-size: 12px !important; }
+.text-button, .host-link, .booking-message-link {
+  color: var(--action-ink);
+  font-weight: 600;
+  border-radius: 4px;
+  text-underline-offset: 3px;
+}
+.text-button:hover, .host-link:hover, .booking-message-link:hover { color: #000; }
+.text-button:hover { background: #f7f7f7; }
+
+.icon-button { border-radius: 50%; }
+.icon-button:hover, .equipment-add-button:hover,
+.booking-calendar-nav button:hover, .host-calendar-controls > button:hover {
+  background: #f0f0f0;
+  color: var(--action-ink);
+}
+.message-composer .send-message { background: var(--action-ink); color: #fff; }
+.settings-sidebar button[aria-current="page"],
+.listing-editor-sidebar button.active, .listing-editor-sidebar button:hover {
+  background: #f2f2f2;
+  color: var(--action-ink);
+}
+.nav-link.active, .category-tab.selected { border-bottom-color: var(--action-ink); }
+.pricing-models button { background: #fff; }
+.pricing-models button.selected { border-color: var(--action-ink); box-shadow: 0 0 0 1px var(--action-ink); }
+.pricing-models svg { color: var(--action-ink); }
+.button-danger { border-radius: var(--action-radius); font-weight: 600; }
+.scheduled-card-actions .danger-action { color: #a32424; }
+
+button:focus-visible, .button-dark:focus-visible, .draft-action-button:focus-visible,
+.pricing-tabs button:focus-visible {
+  outline: 2px solid var(--action-ink);
+  outline-offset: 3px;
+  box-shadow: 0 0 0 2px #fff;
+}
+button:disabled, button:disabled:hover {
+  cursor: not-allowed;
+  opacity: .5;
+  transform: none;
+  filter: none;
+}
+.button-dark:disabled, .search-submit:disabled, .payment-add-button:disabled,
+.tax-dark-button:disabled, .pricing-add-button:disabled {
+  background: #ddd;
+  border-color: #ddd;
+  color: #717171;
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  button, .button-dark { transition: none; }
+}

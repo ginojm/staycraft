@@ -1,0 +1,314 @@
+{
+  "source": "https://geo.api.gouv.fr/departements/972/communes",
+  "reference": "https://www.insee.fr/fr/metadonnees/geographie/departement/972-martinique",
+  "retrievedOn": "2026-12-27",
+  "communes": [
+    {
+      "nom": "L'Ajoupa-Bouillon",
+      "code": "97201",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97216"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Les Anses-d'Arlet",
+      "code": "97202",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97217"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Basse-Pointe",
+      "code": "97203",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97218"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Carbet",
+      "code": "97204",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97221"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Case-Pilote",
+      "code": "97205",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97222"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Diamant",
+      "code": "97206",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97223"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Ducos",
+      "code": "97207",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97224"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Fonds-Saint-Denis",
+      "code": "97208",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97250"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Fort-de-France",
+      "code": "97209",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97200",
+        "97234"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le François",
+      "code": "97210",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97240"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Grand'Rivière",
+      "code": "97211",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97218"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Gros-Morne",
+      "code": "97212",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97213"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Lamentin",
+      "code": "97213",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97232"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Lorrain",
+      "code": "97214",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97214"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Macouba",
+      "code": "97215",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97218"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Marigot",
+      "code": "97216",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97225"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Marin",
+      "code": "97217",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97290"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Morne-Rouge",
+      "code": "97218",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97260"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Prêcheur",
+      "code": "97219",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97250"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Rivière-Pilote",
+      "code": "97220",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97211"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Rivière-Salée",
+      "code": "97221",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97215"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Robert",
+      "code": "97222",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97231"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Saint-Esprit",
+      "code": "97223",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97270"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Saint-Joseph",
+      "code": "97224",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97212"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Saint-Pierre",
+      "code": "97225",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97250"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Sainte-Anne",
+      "code": "97226",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97227"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Sainte-Luce",
+      "code": "97227",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97228"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Sainte-Marie",
+      "code": "97228",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97230"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Schœlcher",
+      "code": "97229",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97233"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "La Trinité",
+      "code": "97230",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97220"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Les Trois-Îlets",
+      "code": "97231",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97229"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Vauclin",
+      "code": "97232",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97280"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Le Morne-Vert",
+      "code": "97233",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97226"
+      ],
+      "codeRegion": "02"
+    },
+    {
+      "nom": "Bellefontaine",
+      "code": "97234",
+      "codeDepartement": "972",
+      "codesPostaux": [
+        "97222"
+      ],
+      "codeRegion": "02"
+    }
+  ]
+}

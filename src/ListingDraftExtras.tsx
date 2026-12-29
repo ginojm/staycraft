@@ -1,3 +1,4 @@
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
 import { apiRequest } from './api'
 import { photoUrl } from './data'
@@ -24,7 +25,7 @@ export default function ListingDraftExtras({ draft, onChange }: { draft: Listing
       onChange({ ...draft, additionalServices: [...draft.additionalServices.filter((service) => service.code !== fee.code), ...(amountCents > 0 ? [{ ...fee, amountCents, billingUnit: 'stay' as const, commissionable: false }] : [])] })
     }} /></label>)}</div>
     <h3>Catalogue partagé des prestations supplémentaires</h3><p className="wizard-hint">Sélectionnez les prestations proposées pour ce logement. Leur achat reste facultatif pour le voyageur.</p>
-    {loading && <p role="status">Chargement du catalogue…</p>}{error && <div role="alert"><p>{error}</p><button type="button" className="text-button" onClick={() => void load()}>Réessayer</button></div>}
+    {loading && <p role="status">Chargement du catalogue…</p>}{error && <div role="alert"><ErrorSnackbar>{error}</ErrorSnackbar><button type="button" className="text-button" onClick={() => void load()}>Réessayer</button></div>}
     {!loading && !error && !addons.length && <p>Aucune prestation disponible dans le catalogue partagé.</p>}
     {Object.entries(groups).map(([category, items]) => <details className="pricing-catalog-group wizard-catalog-group" key={category}><summary className="pricing-catalog-group-header"><strong>{category}</strong><span>{items.length} options · {items.filter((item) => draft.selectedCatalogAddonIds?.includes(item.id)).length} sélectionnées</span></summary>{items.map((addon) => <label className="wizard-catalog-option" key={addon.id}><input type="checkbox" checked={draft.selectedCatalogAddonIds?.includes(addon.id) ?? false} onChange={(event) => onChange({ ...draft, selectedCatalogAddonIds: event.target.checked ? [...(draft.selectedCatalogAddonIds || []), addon.id] : (draft.selectedCatalogAddonIds || []).filter((id) => id !== addon.id) })} /><img src={photoUrl(addon.imageUrl, 120)} alt="" loading="lazy" /><span><strong>{addon.name}</strong><small>{addon.description}</small></span><strong>{Number(addon.price).toLocaleString('fr-FR', { style: 'currency', currency: 'EUR' })}<small>{addon.priceUnit === 'hour' ? 'Par heure' : 'Par séjour'}</small></strong></label>)}</details>)}
   </section>

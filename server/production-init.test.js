@@ -34,6 +34,9 @@ test('production initialization is isolated, conservative and idempotent', { ski
         assert.equal((await db.query('SELECT count(*)::int AS count FROM users')).rows[0].count, 12)
         process.env.APP_ENV = 'production'
         process.env.PRODUCTION_DATABASE_NAME = dbName
+        const seedState = await db.query('SELECT u.id::text AS user_id,u.role,l.id::text AS listing_id,l.status FROM users u JOIN listings l ON l.host_id=u.id ORDER BY u.id')
+        assert.deepEqual(seedState.rows.map(({ user_id, role, listing_id, status }) => ({ user_id, role, listing_id, status })), Array.from({ length: 12 }, (_, i) => ({ user_id: `10000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`, role: i < 3 ? 'host' : 'user', listing_id: `20000000-0000-4000-8000-${String(i + 1).padStart(12, '0')}`, status: i < 3 ? 'draft' : 'archived' })))
+        assert.deepEqual((await db.query('SELECT id,next_value FROM billing_invoice_sequences')).rows, [{ id: true, next_value: '1' }])
         await assert.rejects(initializeProduction(db, true), /identity marker/)
         await db.query(`COMMENT ON DATABASE "${dbName}" IS 'staycraft:production-initialization-allowed'`)
         await db.query('DELETE FROM schema_migrations WHERE name=$1', [lastMigration])
@@ -48,6 +51,9 @@ test('production initialization is isolated, conservative and idempotent', { ski
         const initialPricing = (await db.query('SELECT * FROM pricing_platform_settings WHERE id=true')).rows[0]
         assert.equal(isInitialPricingPlatformSettings(initialPricing), true)
         assert.equal((await initializeProduction(db)).simulated, true)
+        await db.query('UPDATE billing_invoice_sequences SET next_value=2 WHERE id=true')
+        await assert.rejects(initializeProduction(db), /Unexpected billing invoice sequence/)
+        await db.query('UPDATE billing_invoice_sequences SET next_value=1 WHERE id=true')
         await db.query('UPDATE pricing_platform_settings SET enabled=true')
         await assert.rejects(initializeProduction(db), /Unexpected pricing platform configuration/)
         await db.query('UPDATE pricing_platform_settings SET enabled=false, commission_model=$1, traveler_rate_bps=0, host_rate_bps=0, traveler_min_cents=NULL, traveler_max_cents=NULL, vat_rate_bps=0, legacy_service_fee_bps=1200, commission_bases=$2::jsonb, updated_by=NULL', ['traveler_only', JSON.stringify({ lodging: true, addons: true, cleaning: false, linen: false, touristTax: false, deposit: false })])

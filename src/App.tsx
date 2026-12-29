@@ -1,3 +1,5 @@
+import { confirmAction } from './ConfirmDialog'
+import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowRight,
@@ -46,6 +48,8 @@ type Booking = {
   guests: number
   total: number
   status: string
+  invoiceNumber?: string
+  invoiceUrl?: string
   addons: { name: string; price: number; quantity: number; unitType: 'fixed' | 'hour' }[]
 }
 
@@ -282,7 +286,7 @@ function CalendarPicker({ start, end, blockedRanges, onChange }: { start: string
       return <button key={key} type="button" className={`booking-calendar-day ${!inMonth ? 'is-outside' : ''} ${blocked ? 'is-blocked' : ''} ${blockedStart ? 'is-blocked-start' : ''} ${blockedEnd ? 'is-blocked-end' : ''} ${selected ? 'is-selected' : ''} ${between ? 'is-between' : ''}`} disabled={past || (blocked && !departureBoundaryAvailable) || !inMonth} onClick={() => selectDate(key)} title={blockedStart ? 'Disponible pour un départ uniquement' : blockedEnd ? 'Disponible pour une arrivée' : blocked ? 'Déjà réservé' : 'Disponible'} aria-label={`${key}${blockedStart ? ', départ uniquement' : blockedEnd ? ', arrivée disponible' : blocked ? ', déjà réservé' : ''}`}><span className="calendar-day-number">{date.getDate()}</span>{inMonth && (blocked || blockedEnd) && <span aria-hidden="true" className={`calendar-reservation-band ${blockedStart ? 'band-start' : ''} ${blockedEnd ? 'band-end' : ''}`} />}</button>
     })}</div>
     <div className="booking-calendar-legend"><span><i className="booking-calendar-dot is-free" /> Disponible</span><span><i className="booking-calendar-dot is-occupied" /> Réservé</span></div>
-    {calendarError && <p className="booking-calendar-error">{calendarError}</p>}
+    {calendarError && <ErrorSnackbar>{calendarError}</ErrorSnackbar>}
   </div>
 }
 
@@ -330,6 +334,7 @@ function App() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false)
   const [confirmationOpen, setConfirmationOpen] = useState(false)
+  const [confirmationInvoice, setConfirmationInvoice] = useState<{ number?: string | null; url: string } | null>(null)
   const [verificationToken, setVerificationToken] = useState<string>()
   const [verificationOpen, setVerificationOpen] = useState(false)
   const [toast, setToast] = useState('')
@@ -367,8 +372,9 @@ function App() {
     window.history.replaceState(null, '', window.location.pathname)
     const failure = 'Un incident est survenu lors du paiement de votre réservation, veuillez réessayer de nouveau. Votre réservation n’a pas été confirmée.'
     if (payment !== 'success' || !sessionId) { setToast(failure); return }
-    void apiRequest('/payments/verify', token, { method: 'POST', body: JSON.stringify({ sessionId }) })
-      .then(async () => {
+    void apiRequest<{ confirmed: boolean; invoice?: { number?: string | null; url: string } | null }>('/payments/verify', token, { method: 'POST', body: JSON.stringify({ sessionId }) })
+      .then(async ({ invoice }) => {
+        setConfirmationInvoice(invoice ?? null)
         const [trips, inbox] = await Promise.all([
           apiRequest<{ bookings: Booking[] }>('/bookings', token),
           apiRequest<{ conversations: ApiConversation[] }>('/conversations', token),
@@ -658,7 +664,7 @@ function App() {
 
   const cancelBooking = async (booking: Booking) => {
     if (!canCancelBooking(booking) || cancellingBookingId) return
-    if (!window.confirm('Annuler cette réservation ? Les dates seront libérées. Si vous avez déjà payé, cette action ne déclenche pas de remboursement automatique.')) return
+    if (!(await confirmAction('Annuler cette réservation ? Les dates seront libérées. Si vous avez déjà payé, cette action ne déclenche pas de remboursement automatique.'))) return
     setCancellingBookingId(booking.id)
     try {
       await apiRequest(`/bookings/${booking.id}/cancel`, token, { method: 'POST' })
@@ -687,6 +693,10 @@ function App() {
   }
 
   const openBooking = (stay: Stay) => {
+    if (profile && stay.hostId === profile.id) {
+      setToast('Vous ne pouvez pas réserver votre propre logement. Utilisez un compte voyageur distinct.')
+      return
+    }
     if (!profile) {
       setSelectedStay(null)
       setPendingStay(stay)
@@ -700,7 +710,7 @@ function App() {
     setBookingStay(stay)
   }
 
-  const confirmBooking = async (stay: Stay, start: string, end: string, guestCount: number, addOns: { id: string; quantity: number }[]) => {
+  const confirmBooking = async (stay: Stay, start: string, end: string, guestCount: number, addOns: { id: string; quantity: number }[], taxableGuests = guestCount) => {
     if (new Date(end) <= new Date(start)) {
       setToast('La date de départ doit être après la date d’arrivée')
       return
@@ -712,14 +722,14 @@ function App() {
     try {
       const { clientSecret } = await apiRequest<{ clientSecret: string }>('/bookings', token, {
         method: 'POST',
-        body: JSON.stringify({ listingId: stay.id, checkIn: start, checkOut: end, guests: guestCount, addOns }),
+        body: JSON.stringify({ listingId: stay.id, checkIn: start, checkOut: end, guests: guestCount, taxableGuests, addOns }),
       })
       setBookingStay(null)
       setStripeClientSecret(clientSecret)
       setStripeModalOpen(true)
     } catch (error) {
       console.error(error)
-      setToast('Un incident est survenu lors du paiement de votre réservation, veuillez réessayer de nouveau. Votre réservation n’a pas été confirmée.')
+      setToast(error instanceof Error ? error.message : 'Impossible de confirmer la réservation. Veuillez réessayer.')
     }
   }
 
@@ -735,9 +745,16 @@ function App() {
     setHostOpen(true)
   }
 
+  const openManagedListings = () => {
+    setAccountOpen(false)
+    if (!profile) { openHost(); return }
+    setManageListingsOpen(true)
+  }
+
   const isSuperhost = profile?.role === 'superhost'
     || profile?.role === 'admin'
     || profile?.email.trim().toLowerCase() === 'foyal.toloman@gmail.com'
+  const canManageListings = isSuperhost || profile?.role === 'host'
   const canUseCalendars = isSuperhost || hasHostCalendar
   useEffect(() => {
     let active = true
@@ -801,10 +818,10 @@ function App() {
   }
 
   if (verificationOpen) return <EmailVerification token={verificationToken} sessionToken={token} profile={profile} onVerified={(nextProfile) => { if (nextProfile) setProfile(nextProfile); setVerificationToken(undefined) }} onClose={() => { setVerificationOpen(false); setVerificationToken(undefined) }} />
-  if (hostOpen) return <HostListingFlow token={token} profileName={profile?.name} onClose={() => setHostOpen(false)} onPublished={(listing) => { setStays((current) => [listing, ...current]); setHostOpen(false); setCategory('Tout'); setFavoritesOnly(false); setView('stays'); setToast('Votre annonce est en ligne') }} toast={toast} />
+  if (hostOpen) return <HostListingFlow token={token} profileName={profile?.name} onClose={() => setHostOpen(false)} onPublished={(_listing) => { setProfile((current) => current && current.role === 'user' ? { ...current, role: 'host' } : current); setHostOpen(false); setCategory('Tout'); setFavoritesOnly(false); setView('stays'); setToast('Votre annonce est enregistrée et masquée, en attente de publication par un superhôte.') }} toast={toast} />
   if (accountSettingsOpen && profile) return <AccountSettings token={token} profile={profile} onClose={() => setAccountSettingsOpen(false)} onSaved={(nextProfile) => { setProfile(nextProfile); localStorage.setItem('foyaltoloman:profile', JSON.stringify(nextProfile)) }} />
   if (settingsOpen) return <Settings token={token} onClose={() => setSettingsOpen(false)} onManageListings={() => { setSettingsOpen(false); setManageListingsOpen(true) }} />
-  if (manageListingsOpen) return <ManageListings token={token} onClose={() => { setManageListingsOpen(false); void apiRequest<{ listings: Stay[] }>('/listings').then(({ listings }) => setStays(listings)).catch(() => setToast('Impossible d’actualiser les logements.')) }} onCreate={() => { setManageListingsOpen(false); openHost() }} />
+  if (manageListingsOpen) return <ManageListings token={token} admin={isSuperhost} onClose={() => { setManageListingsOpen(false); void apiRequest<{ listings: Stay[] }>('/listings').then(({ listings }) => setStays(listings)).catch(() => setToast('Impossible d’actualiser les logements.')) }} onCreate={() => { setManageListingsOpen(false); openHost() }} />
   if (canUseCalendars && view === 'calendars') return <Calendars token={token} onClose={() => { setView('stays'); setToast('') }} />
 
   return (
@@ -822,7 +839,7 @@ function App() {
         </nav>
 
         <div className="header-actions">
-          <button className="host-link" onClick={openHost}>{profile ? 'Devenez hôte' : 'Créer mon compte'} <ArrowRight size={15} /></button>
+          <button className="host-link" onClick={canManageListings ? openManagedListings : openHost}>{canManageListings ? 'Gérer mes annonces' : profile ? 'Devenez hôte' : 'Créer mon compte'} <ArrowRight size={15} /></button>
           <div className="account-wrap">
             <button className="account-button" onClick={() => setAccountOpen(!accountOpen)} aria-label="Ouvrir le menu de compte" aria-expanded={accountOpen}>
               <Menu size={18} />
@@ -839,9 +856,8 @@ function App() {
                 <button onClick={openFavorites}>Mes favoris <span>{favorites.length}</span></button>
                 <button onClick={openMessages}>Messages <span>{unreadConversationCount > 0 ? `Reçu · ${unreadConversationCount}` : '0'}</span></button>
                 <div className="menu-divider" />
-                <button onClick={() => { setAccountOpen(false); openHost() }}>Devenir hôte</button>
+                {canManageListings ? <button onClick={openManagedListings}>Gérer mes annonces</button> : <button onClick={() => { setAccountOpen(false); openHost() }}>Devenir hôte</button>}
                 {isSuperhost && <button onClick={() => { setAccountOpen(false); openHost() }}>Créer une annonce</button>}
-                {isSuperhost && <button onClick={() => { setAccountOpen(false); setManageListingsOpen(true) }}>Gérer les annonces</button>}
                 <div className="menu-divider" />
                 {isSuperhost && <button onClick={() => { setAccountOpen(false); setSettingsOpen(true) }}><SettingsIcon size={15} /> Paramètres</button>}
                 </>}
@@ -947,7 +963,7 @@ function App() {
                     <img src={photoUrl(booking.image, 520)} alt={booking.title} />
                     <div className="trip-info"><span className="trip-status"><Check size={13} /> {booking.status === 'pending' ? 'En attente' : booking.status === 'confirmed' ? 'Confirmée' : booking.status === 'completed' ? 'Terminée' : 'Annulée'}</span><h3>{booking.title}</h3><p>{booking.location}</p><div className="trip-dates"><CalendarDays size={15} /> {formatDate(booking.checkIn)} — {formatDate(booking.checkOut)} <span>·</span> <Users size={15} /> {booking.guests} voyageur{booking.guests > 1 ? 's' : ''}</div>{booking.addons.length > 0 && <p className="trip-addons">Options : {booking.addons.map((addon) => `${addon.name}${addon.unitType === 'hour' ? ` (${addon.quantity} h)` : ''}`).join(' · ')}</p>}</div>
                     <div className="trip-total"><span>Total du séjour</span><strong>{booking.total} €</strong></div>
-                    <div className="trip-cancellation"><button type="button" className="text-button" disabled={!canCancelBooking(booking) || Boolean(cancellingBookingId)} onClick={() => void cancelBooking(booking)}>{cancellingBookingId === booking.id ? 'Annulation…' : booking.status === 'cancelled' ? 'Réservation annulée' : 'Annuler la réservation'}</button><small>Possible jusqu’à la veille de l’arrivée (heure de Martinique).</small></div>
+                    <div className="trip-cancellation">{booking.invoiceUrl && <a className="trip-invoice-link" href={booking.invoiceUrl} target="_blank" rel="noreferrer">Voir la facture{booking.invoiceNumber ? ` · ${booking.invoiceNumber}` : ''} <ArrowRight size={14} /></a>}<button type="button" className="text-button" disabled={!canCancelBooking(booking) || Boolean(cancellingBookingId)} onClick={() => void cancelBooking(booking)}>{cancellingBookingId === booking.id ? 'Annulation…' : booking.status === 'cancelled' ? 'Réservation annulée' : 'Annuler la réservation'}</button><small>Possible jusqu’à la veille de l’arrivée (heure de Martinique).</small></div>
                   </article>
                 ))}
               </div>
@@ -1015,7 +1031,7 @@ function App() {
         <button type="button" className="text-button" onClick={() => setAuthMode(authMode === 'register' ? 'login' : 'register')}>{authMode === 'register' ? 'J’ai déjà un compte' : 'Créer un compte'}</button>
         <p className="form-note">Mot de passe haché et informations enregistrées de façon sécurisée.</p>
       </form></Modal>}
-      {confirmationOpen && <Modal title="Reservation enregistree" subtitle="Votre sejour est confirme" onClose={() => setConfirmationOpen(false)}><div className="dialog-form confirmation-content"><div className="empty-icon"><Check size={25} /></div><p>Votre reservation a bien ete enregistree.</p><p className="form-note">La confirmation sera envoyee par e-mail{profile?.email ? ` a ${profile.email}` : ''}.</p><button className="button-dark full-button" onClick={() => setConfirmationOpen(false)}>Voir mes voyages <ArrowRight size={16} /></button></div></Modal>}
+      {confirmationOpen && <Modal title="Reservation enregistree" subtitle="Votre sejour est confirme" onClose={() => setConfirmationOpen(false)}><div className="dialog-form confirmation-content"><div className="empty-icon"><Check size={25} /></div><p>Votre reservation a bien ete enregistree.</p><p className="form-note">La confirmation sera envoyee par e-mail{profile?.email ? ` a ${profile.email}` : ''}.</p>{confirmationInvoice?.url && <a className="button-dark full-button confirmation-invoice-link" href={confirmationInvoice.url} target="_blank" rel="noreferrer">Voir votre facture{confirmationInvoice.number ? ` · ${confirmationInvoice.number}` : ''} <ArrowRight size={16} /></a>}<button className="button-dark full-button" onClick={() => setConfirmationOpen(false)}>Voir mes voyages <ArrowRight size={16} /></button></div></Modal>}
       {toast && <div className="toast" role="status"><Check size={17} /> {toast}</div>}
     </div>
   )
@@ -1084,10 +1100,10 @@ function MessagesPanel({
   return (
     <div className="messages-page">
       {isSuperhost && messagingSettingsOpen && <MessagingSettings token={token} onClose={() => setMessagingSettingsOpen(false)} onDraft={onDraftChange} conversations={conversations} onSelect={onSelectConversation} />}
-      {mutationError && <p role="alert" className="wizard-error">{mutationError}</p>}
+      {mutationError && <ErrorSnackbar>{mutationError}</ErrorSnackbar>}
       {contextMenu && <div className="message-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }}>
         <button role="menuitem" disabled={mutationBusy} onClick={() => { setEditingMessage({ id: contextMenu.message.id, conversationId: contextMenu.conversationId, body: contextMenu.message.text }); setContextMenu(null) }}>Modifier</button>
-        <button role="menuitem" disabled={mutationBusy} onClick={() => { if (window.confirm('Supprimer définitivement ce message ?')) void mutateMessage(contextMenu.conversationId, contextMenu.message.id, null) }}>Supprimer</button>
+        <button role="menuitem" disabled={mutationBusy} onClick={async () => { if ((await confirmAction('Supprimer définitivement ce message ?'))) void mutateMessage(contextMenu.conversationId, contextMenu.message.id, null) }}>Supprimer</button>
       </div>}
       {editingMessage && <Modal title="Modifier le message" onClose={() => { if (!mutationBusy) setEditingMessage(null) }}><form className="dialog-form" onSubmit={(event) => { event.preventDefault(); void mutateMessage(editingMessage.conversationId, editingMessage.id, editingMessage.body) }}><textarea aria-label="Message à modifier" rows={6} maxLength={5000} required value={editingMessage.body} onChange={(event) => setEditingMessage({ ...editingMessage, body: event.target.value })} /><button className="button-dark" disabled={mutationBusy}>Enregistrer</button></form></Modal>}
       <div className="messages-heading">
@@ -1191,17 +1207,19 @@ function StripeCheckoutModal({ clientSecret, onClose }: { clientSecret: string; 
     }
   }, [clientSecret])
 
-  return <Modal title="Paiement sécurisé" subtitle="Réglez votre réservation directement dans Foyaltoloman" onClose={onClose} wide><div className="stripe-checkout-shell">{loading && <p className="stripe-checkout-status">Chargement du paiement sécurisé…</p>}{error ? <div className="stripe-checkout-error"><strong>Paiement indisponible</strong><p>{error}</p><button className="button-dark" onClick={onClose}>Fermer</button></div> : <div ref={checkoutContainer} className="stripe-checkout-container" />}</div></Modal>
+  return <Modal title="Paiement sécurisé" subtitle="Réglez votre réservation directement dans Foyaltoloman" onClose={onClose} wide><div className="stripe-checkout-shell">{loading && <p className="stripe-checkout-status">Chargement du paiement sécurisé…</p>}{error ? <div className="stripe-checkout-error"><strong>Paiement indisponible</strong><ErrorSnackbar>{error}</ErrorSnackbar><button className="button-dark" onClick={onClose}>Fermer</button></div> : <div ref={checkoutContainer} className="stripe-checkout-container" />}</div></Modal>
 }
 
-function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, initialCheckOut, initialGuests, onClose, onPreviewAddon, onConfirm }: { token: string; stay: Stay; addons: BookingAddon[]; blockedRanges: BookingRange[]; initialCheckIn: string; initialCheckOut: string; initialGuests: number; onClose: () => void; onPreviewAddon: (addon: BookingAddon) => void; onConfirm: (stay: Stay, checkIn: string, checkOut: string, guests: number, addOns: { id: string; quantity: number }[]) => void }) {
+function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, initialCheckOut, initialGuests, onClose, onPreviewAddon, onConfirm }: { token: string; stay: Stay; addons: BookingAddon[]; blockedRanges: BookingRange[]; initialCheckIn: string; initialCheckOut: string; initialGuests: number; onClose: () => void; onPreviewAddon: (addon: BookingAddon) => void; onConfirm: (stay: Stay, checkIn: string, checkOut: string, guests: number, addOns: { id: string; quantity: number }[], taxableGuests?: number) => void }) {
   const [start, setStart] = useState(initialCheckIn)
   const [end, setEnd] = useState(initialCheckOut)
   const [guestCount, setGuestCount] = useState(initialGuests)
+  const [exemptGuests, setExemptGuests] = useState(0)
+  const taxableGuests = guestCount - Math.min(exemptGuests, guestCount)
   const [availableAddons, setAvailableAddons] = useState<BookingAddon[]>(addons)
   const [selectedAddonQuantities, setSelectedAddonQuantities] = useState<Record<string, number>>({})
   const nights = nightCount(start, end)
-  const [quote, setQuote] = useState<{ totals: { grossLodgingCents: number; cleaningCents: number; serviceFeeCents: number; touristTaxCents: number; travelerTotalCents: number }; nightlyBreakdown: { cents: number }[] } | null>(null)
+  const [quote, setQuote] = useState<{ input: { billingVat?: { rateBps: number } }; addons: { id: string; name: string; quantity: number; lineTotalCents: number }[]; totals: { grossLodgingCents: number; cleaningCents: number; serviceFeeCents: number; touristTaxCents: number; travelerTotalCents: number }; nightlyBreakdown: { cents: number }[] } | null>(null)
   const [quoteError, setQuoteError] = useState('')
   useEffect(() => {
     let active = true
@@ -1215,14 +1233,17 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
   useEffect(() => {
     let active = true
     setQuoteError('')
-    void apiRequest<typeof quote>('/pricing/quote', token, { method: 'POST', body: JSON.stringify({ listingId: stay.id, checkIn: start, checkOut: end, guests: guestCount, addOns: selectedAddons.map(({ id, quantity }) => ({ id, quantity })) }) })
+    void apiRequest<typeof quote>('/pricing/quote', token, { method: 'POST', body: JSON.stringify({ listingId: stay.id, checkIn: start, checkOut: end, guests: guestCount, taxableGuests, addOns: selectedAddons.map(({ id, quantity }) => ({ id, quantity })) }) })
       .then((result) => { if (active) setQuote(result) })
       .catch((error) => { if (active) { setQuote(null); setQuoteError(error instanceof Error ? error.message : 'Le devis est indisponible.') } })
     return () => { active = false }
-  }, [token, stay.id, start, end, guestCount, JSON.stringify(selectedAddons.map(({ id, quantity }) => ({ id, quantity })))])
-  const subtotal = quote ? quote.totals.grossLodgingCents / 100 : stay.price * nights
-  const serviceFee = quote ? quote.totals.serviceFeeCents / 100 : Math.round(subtotal * 0.12)
-  const addonsTotal = selectedAddons.reduce((total, addon) => total + addon.price * addon.quantity, 0)
+  }, [token, stay.id, start, end, guestCount, taxableGuests, JSON.stringify(selectedAddons.map(({ id, quantity }) => ({ id, quantity })))])
+  const vatRate = quote?.input?.billingVat?.rateBps ?? 0
+  const cleaningTtcCents = quote ? quote.totals.cleaningCents + Math.round(quote.totals.cleaningCents * vatRate / 10000) : 0
+  const quotedOptions = (quote?.addons ?? []).map((addon) => ({ ...addon, totalTtcCents: addon.lineTotalCents + Math.round(addon.lineTotalCents * vatRate / 10000) }))
+  // Allocate rounding differences to the accommodation aggregate so displayed
+  // items always sum to the authoritative amount charged by Checkout.
+  const lodgingTtcCents = quote ? quote.totals.travelerTotalCents - quote.totals.touristTaxCents - cleaningTtcCents - quotedOptions.reduce((sum, addon) => sum + addon.totalTtcCents, 0) : 0
   const groupedAddons = addonCategories
     .map((category) => ({ category, items: availableAddons.filter((addon) => addon.category === category) }))
     .filter((group) => group.items.length > 0)
@@ -1244,7 +1265,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
 
   return <Modal title="Confirmez votre séjour" subtitle={stay.location} onClose={onClose}>
     <div className="booking-preview"><img src={photoUrl(stay.image, 360)} alt="" /><div><strong>{stay.title}</strong><span><Star size={13} fill="currentColor" /> {stay.reviews ? stay.rating.toFixed(2) : 'Nouveau'} · {stay.category}</span></div></div>
-    <form className="dialog-form booking-form" onSubmit={(event) => { event.preventDefault(); onConfirm(stay, start, end, guestCount, selectedAddons.map(({ id, quantity }) => ({ id, quantity }))) }}>
+    <form className="dialog-form booking-form" onSubmit={(event) => { event.preventDefault(); onConfirm(stay, start, end, guestCount, selectedAddons.map(({ id, quantity }) => ({ id, quantity })), taxableGuests) }}>
       <div className="form-row">
         <label>Arrivée<input type="text" value={start ? start.split('-').reverse().join('/') : ''} placeholder="Choisir dans le calendrier" readOnly aria-describedby="booking-date-help" /></label>
         <label>Départ<input type="text" value={end ? end.split('-').reverse().join('/') : ''} placeholder="Choisir dans le calendrier" readOnly aria-describedby="booking-date-help" /></label>
@@ -1253,6 +1274,7 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
       <p id="booking-date-help" className="form-note">Sélectionnez vos dates dans le calendrier de disponibilités.</p>
       {blockedRanges.length > 0 && <p className="form-note booking-availability-note">Les journées dorées sont déjà réservées. Le jour de départ reste disponible pour une nouvelle arrivée.</p>}
       <label>Voyageurs<select value={guestCount} onChange={(event) => setGuestCount(Number(event.target.value))}>{[1, 2, 3, 4, 5, 6, 7, 8].map((count) => <option key={count} value={count}>{count} voyageur{count > 1 ? 's' : ''}</option>)}</select></label>
+      <label>Voyageurs exonérés de taxe de séjour<select value={Math.min(exemptGuests, guestCount)} onChange={(event) => setExemptGuests(Number(event.target.value))}>{Array.from({ length: guestCount + 1 }, (_, count) => <option key={count} value={count}>{count}</option>)}</select></label><p className="form-note">Indiquez les mineurs et les autres personnes bénéficiant légalement d’une exonération. Les justificatifs peuvent être demandés.</p>
       {availableAddons.length > 0 && <fieldset className="addon-section">
         <legend>Personnalisez votre séjour</legend>
         <p>Choisissez vos options. Les horaires anticipés et tardifs restent soumis à disponibilité.</p>
@@ -1286,14 +1308,16 @@ function BookingModal({ token, stay, addons, blockedRanges, initialCheckIn, init
         </div>
       </fieldset>}
       <div className="price-breakdown">
-        <div><span>{stay.price} € × {nights} nuit{nights > 1 ? 's' : ''}</span><span>{subtotal} €</span></div>
-        <div><span>Frais de service</span><span>{serviceFee} €</span></div>
-        <div><span>Ménage</span><span>{formatEuro(stay.cleaningFee)}</span></div>
-        {selectedAddons.map((addon) => <div key={addon.id}><span>{addon.name}{addon.priceUnit === 'hour' ? ` × ${addon.quantity} h` : ''}</span><span>{formatEuro(addon.price * addon.quantity)}</span></div>)}
-        {quote?.totals.touristTaxCents ? <div><span>Taxe de sÃ©jour</span><span>{formatEuro(quote.totals.touristTaxCents / 100)}</span></div> : null}
-        <div className="price-total-line"><strong>Total</strong><strong>{formatEuro(quote ? quote.totals.travelerTotalCents / 100 : subtotal + serviceFee + stay.cleaningFee + addonsTotal)}</strong></div>
+        {quote ? <>
+          <div><span>{formatEuro(lodgingTtcCents / (100 * Math.max(1, nights)))} TTC × {nights} nuit{nights > 1 ? 's' : ''}</span><span>{formatEuro(lodgingTtcCents / 100)}</span></div>
+          <div><span>Taxe de séjour</span><span>{formatEuro(quote.totals.touristTaxCents / 100)}</span></div>
+          <div><span>Frais de ménage TTC</span><span>{formatEuro(cleaningTtcCents / 100)}</span></div>
+          {quotedOptions.map((addon) => <div key={addon.id}><span>{addon.name} TTC</span><span>{formatEuro(addon.totalTtcCents / 100)}</span></div>)}
+          <p className="form-note">Commission et TVA incluses dans les prix TTC. Tarif moyen par nuit après remises.</p>
+          <div className="price-total-line"><strong>Total TTC</strong><strong>{formatEuro(quote.totals.travelerTotalCents / 100)}</strong></div>
+        </> : <p role="status">Calcul du prix TTC…</p>}
       </div>
-      {quoteError && <p className="wizard-error" role="alert">{quoteError}</p>}
+      {quoteError && <ErrorSnackbar>{quoteError}</ErrorSnackbar>}
       <button className="button-dark full-button" type="submit" disabled={!quote || Boolean(quoteError)}>Payer avec Stripe <Check size={17} /></button>
       <p className="form-note">Votre réservation sera enregistrée uniquement après confirmation du paiement.</p>
     </form>
