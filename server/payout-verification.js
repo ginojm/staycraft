@@ -4,6 +4,7 @@ import rateLimit from 'express-rate-limit'
 import { pool } from './db.js'
 import { payoutVerificationConfig, verificationExecutionAllowed } from './payout-verification-config.js'
 import { stripeVerificationProvider } from './payout-verification-provider.js'
+import { isAuthorizedPayoutBeneficiary, payoutVerificationAccess, payoutVerificationUser } from './payout-verification-access.js'
 
 const uuid=z.string().uuid()
 const problem=(code,message,status=409)=>Object.assign(new Error(message),{code,status})
@@ -13,7 +14,7 @@ export const safeTest=row=>row?Object.fromEntries(['id','superhost_id','bank_acc
 export function createPayoutVerificationService({db=pool,config=payoutVerificationConfig(),getProvider,notify=async()=>false}={}) {
   const provider=()=>getProvider()
   async function snapshot(userId) {
-    const bank=(await db.query("SELECT id,holder_name,iban_last4,bic_last4,bank_country,updated_at FROM account_payout_methods WHERE user_id=$1 AND status='active' ORDER BY is_default DESC,created_at DESC LIMIT 1",[userId])).rows[0]||null
+    const bank=(await db.query("SELECT id,user_id,holder_name,iban_last4,bic_last4,bank_country,updated_at FROM account_payout_methods WHERE user_id=$1 AND status='active' ORDER BY is_default DESC,created_at DESC LIMIT 1",[userId])).rows[0]||null
     const permission=(await db.query('SELECT * FROM payout_verification_permissions WHERE superhost_id=$1 AND environment=$2',[userId,config.environment])).rows[0]||null
     const test=(await db.query('SELECT * FROM payout_verification_tests WHERE superhost_id=$1 AND environment=$2',[userId,config.environment])).rows[0]||null
     return {bank,permission,test}
@@ -26,19 +27,20 @@ export function createPayoutVerificationService({db=pool,config=payoutVerificati
     try {
       await client.query('BEGIN')
       await client.query("SELECT pg_advisory_xact_lock(hashtext('payout-verification-budget'))")
-      const owner=(await client.query('SELECT role,is_active,email_verified_at FROM users WHERE id=$1 FOR KEY SHARE',[userId])).rows[0]
-      if(!owner?.is_active||!owner.email_verified_at||owner.role!=='superhost')throw problem('FORBIDDEN','Compte superhôte actif et vérifié requis.',403)
+      const owner=(await client.query('SELECT id,role,is_active,email_verified_at FROM users WHERE id=$1 FOR KEY SHARE',[userId])).rows[0]
+      if(!payoutVerificationAccess(owner,config).canViewOwn)throw problem('FORBIDDEN','Compte administrateur ou superhôte actif et vérifié requis.',403)
+      const reviewer=retry?await payoutVerificationUser(client,approvedBy):null
+      if(retry&&!payoutVerificationAccess(reviewer,config).canAuthorizeRetry)throw problem('FORBIDDEN','Autorisation administrative explicite requise.',403)
       const previous=(await client.query('SELECT * FROM payout_verification_tests WHERE superhost_id=$1 AND environment=$2 FOR UPDATE',[userId,config.environment])).rows[0]
-      if(previous&&(!retry||!config.approvers.includes(approvedBy)||previous.status!=='FAILED'||previous.failure_code!=='PRECHECK_FAILED'||previous.success_locked_at||previous.provider_transfer_id||previous.provider_payout_id))throw problem('ALREADY_REQUESTED','Une demande existe déjà. Aucun nouvel envoi n’est autorisé ; utilisez le rapprochement.')
+      if(previous&&(!retry||previous.status!=='FAILED'||previous.failure_code!=='PRECHECK_FAILED'||previous.success_locked_at||previous.provider_transfer_id||previous.provider_payout_id))throw problem('ALREADY_REQUESTED','Une demande existe déjà. Aucun nouvel envoi n’est autorisé ; utilisez le rapprochement.')
       if(retry&&(!previous||simulation))throw problem('RETRY_FORBIDDEN','Nouvelle tentative non autorisée.')
       bank=(await client.query("SELECT * FROM account_payout_methods WHERE user_id=$1 AND status='active' ORDER BY is_default DESC,created_at DESC LIMIT 1 FOR UPDATE",[userId])).rows[0]
       if(!bank)throw problem('BANK_MISSING','Ajoutez d’abord un compte bancaire dans Mon compte → Paiements et versements.')
       permission=(await client.query('SELECT * FROM payout_verification_permissions WHERE superhost_id=$1 AND environment=$2 FOR UPDATE',[userId,config.environment])).rows[0]
       if(previous&&(previous.bank_account_id!==bank.id||previous.provider_account_id!==permission?.provider_account_id||previous.provider_bank_id!==permission?.provider_bank_id))throw problem('BANK_CHANGED','Le compte bénéficiaire a changé. Contrôle administratif obligatoire ; aucune relance automatique.')
       if(!simulation) {
-        if(!permission?.enabled||permission.bank_account_id!==bank.id||!config.approvers.includes(permission.approved_by))throw problem('NOT_AUTHORIZED','Ce bénéficiaire et ce compte bancaire doivent être autorisés par la plateforme.',403)
-        const approver=(await client.query("SELECT 1 FROM users WHERE id=$1 AND role='superhost' AND is_active AND email_verified_at IS NOT NULL",[permission.approved_by])).rowCount
-        if(!approver)throw problem('APPROVAL_REVOKED','L’autorisation administrative n’est plus valide.',403)
+        const approver=await payoutVerificationUser(client,permission?.approved_by)
+        if(!isAuthorizedPayoutBeneficiary({user:owner,bank,permission,approver},config))throw problem('NOT_AUTHORIZED','Ce bénéficiaire et ce compte bancaire doivent être explicitement autorisés par la plateforme.',403)
         const reserved=(await client.query("SELECT count(*)::int AS count FROM payout_verification_tests WHERE environment=$1 AND provider='stripe'",[config.environment])).rows[0].count
         if((reserved+(previous?0:1))*(50+config.maxFeeCents)>config.budgetCents)throw problem('BUDGET_EXCEEDED','Plafond global des virements de vérification atteint.')
       }
@@ -111,7 +113,7 @@ export function createPayoutVerificationService({db=pool,config=payoutVerificati
         await client.query('UPDATE payout_verification_tests SET notification_id=$2 WHERE id=$1',[test.id,notification.id])
       }
       if(next==='REVERSED'&&current.status!=='REVERSED') {
-        await client.query("INSERT INTO notifications (user_id,kind,payload) SELECT id,'payout_verification_alert',$1 FROM users WHERE role='superhost' AND is_active",[JSON.stringify({title:'Virement de vérification retourné',testId:test.id,message:'Rapprochement bancaire requis. Le droit au test reste verrouillé.'})])
+        await client.query("INSERT INTO notifications (user_id,kind,payload) SELECT id,'payout_verification_alert',$1 FROM users WHERE role IN ('admin','superhost') AND is_active AND email_verified_at IS NOT NULL AND id::text=ANY($2::text[])",[JSON.stringify({title:'Virement de vérification retourné',testId:test.id,message:'Rapprochement bancaire requis. Le droit au test reste verrouillé.'}),config.approvers])
         if(test.provider==='stripe')await client.query(`INSERT INTO financial_transactions (kind,amount_cents,status,idempotency_key,metadata) VALUES ('adjustment',50,'posted',$1,$2) ON CONFLICT DO NOTHING`,[`payout-verification-return:${test.id}`,JSON.stringify({category:'Retour de vérification bancaire',testId:test.id,providerReference:payout.id,accountingPolicyReference:test.accounting_policy_reference})])
       }
       await audit(client,test.id,null,'provider_status',{status:next})
@@ -153,12 +155,27 @@ export function createPayoutVerificationService({db=pool,config=payoutVerificati
 export function registerPayoutVerification(app,auth,admin,route,{getStripe,notify}={}) {
   const config=payoutVerificationConfig()
   const service=createPayoutVerificationService({config,getProvider:()=>stripeVerificationProvider(getStripe(),config),notify})
-  const guard=async(req,res,next)=>{const user=(await pool.query("SELECT 1 FROM users WHERE id=$1 AND role='superhost' AND is_active AND email_verified_at IS NOT NULL",[req.userId])).rowCount;if(!user)return res.status(403).json({error:'Superhôte autorisé requis.'});next()}
+  const guard=async(req,res,next)=>{
+    req.payoutUser=await payoutVerificationUser(pool,req.userId)
+    req.payoutAccess=payoutVerificationAccess(req.payoutUser,config)
+    if(!req.payoutAccess.canViewOwn)return res.status(403).json({error:'Compte administrateur ou superhôte actif et vérifié requis.'})
+    next()
+  }
+  const administrative=capability=>(req,res,next)=>req.payoutAccess[capability]?next():res.status(403).json({error:'Cette opération est réservée aux administrateurs ou responsables explicitement habilités.',code:'PAYOUT_ADMIN_FORBIDDEN'})
   const limited=rateLimit({windowMs:15*60*1000,limit:8,standardHeaders:'draft-8',legacyHeaders:false,keyGenerator:req=>req.userId,message:{error:'Trop de tentatives de vérification bancaire.'}})
   const wrap=fn=>route(async(req,res)=>{try {await fn(req,res)}catch(error){if(error.status)return res.status(error.status).json({error:error.message,code:error.code});throw error}})
   app.get('/api/admin/payout-verification',auth,admin,route(guard),wrap(async(req,res)=>{
     const {bank,permission,test}=await service.snapshot(req.userId)
-    res.json({currentUserId:req.userId,canApprove:config.approvers.includes(req.userId),bank,providerAccount:permission?{id:permission.provider_account_id,authorized:permission.enabled,updatedAt:permission.approved_at}:null,test:safeTest(test),bankChanged:!!test&&test.bank_account_id!==bank?.id,environment:config.environment,canExecute:verificationExecutionAllowed(config)&&!!permission?.enabled&&permission.bank_account_id===bank?.id&&!test,canSimulate:config.environment!=='production'&&!test,amountCents:50,currency:'EUR',descriptor:'FOYALSTAYS.FR',eligibility:!bank?'Compte bancaire manquant':!permission?.enabled?'Autorisation et rattachement Stripe requis':!verificationExecutionAllowed(config)?'Virements de vérification désactivés':test?'Une demande existe déjà':'Contrôles du prestataire requis avant exécution'})
+    const approver=await payoutVerificationUser(pool,permission?.approved_by)
+    const authorized=isAuthorizedPayoutBeneficiary({user:req.payoutUser,bank,permission,approver},config)
+    const reasons=[]
+    if(test?.success_locked_at)reasons.push('Le test a déjà été effectué. Le droit au virement reste définitivement verrouillé.')
+    else if(test)reasons.push('Une demande existe déjà. Consultez son statut ou effectuez un rapprochement ; aucun nouvel envoi automatique.')
+    if(!bank)reasons.push('Compte bancaire manquant : renseignez votre propre compte dans Mon compte → Paiements et versements.')
+    if(!authorized)reasons.push('Vous ne disposez pas d’une autorisation bancaire explicite valide pour ce compte bénéficiaire.')
+    if(!permission?.provider_account_id||!permission?.provider_bank_id)reasons.push('Aucun compte Stripe et compte bancaire externe ne sont rattachés.')
+    if(!verificationExecutionAllowed(config))reasons.push('Le virement de test est désactivé : les protections globales et la politique de financement doivent être autorisées.')
+    res.json({currentUserId:req.userId,canApprove:req.payoutAccess.canApprove,canSupervise:req.payoutAccess.canSupervise,canAuthorizeRetry:req.payoutAccess.canAuthorizeRetry,bank,providerAccount:permission?{id:permission.provider_account_id,authorized,updatedAt:permission.approved_at}:null,test:safeTest(test),bankChanged:!!test&&test.bank_account_id!==bank?.id,environment:config.environment,canExecute:verificationExecutionAllowed(config)&&authorized&&!test,canSimulate:config.environment!=='production'&&!test,amountCents:50,currency:'EUR',descriptor:'FOYALSTAYS.FR',eligibility:reasons[0]||'Contrôles du prestataire requis avant exécution',eligibilityReasons:reasons})
   }))
   app.post('/api/admin/payout-verification',auth,admin,route(guard),limited,wrap(async(req,res)=>{z.object({}).strict().parse(req.body);res.status(201).json({test:await service.start(req.userId,{authIssuedAt:req.authIssuedAt})})}))
   app.post('/api/admin/payout-verification/simulate',auth,admin,route(guard),limited,wrap(async(req,res)=>{const input=z.object({outcome:z.enum(['success','failure','uncertain']).default('success')}).strict().parse(req.body);res.status(201).json({test:await service.start(req.userId,{simulation:true,outcome:input.outcome})})}))
@@ -167,26 +184,27 @@ export function registerPayoutVerification(app,auth,admin,route,{getStripe,notif
     z.object({}).strict().parse(req.body)
     if(config.environment==='development'||!['test','live'].includes(config.stripeMode))throw problem('PROVIDER_DISABLED','Contrôle Stripe indisponible : simulation locale uniquement.',503)
     const {permission,bank}=await service.snapshot(req.userId)
-    if(!permission?.enabled||!bank||permission.bank_account_id!==bank.id)throw problem('NOT_CONFIGURED','Autorisation et rattachement bancaire requis.')
+    const approver=await payoutVerificationUser(pool,permission?.approved_by)
+    if(!isAuthorizedPayoutBeneficiary({user:req.payoutUser,bank,permission,approver},config))throw problem('NOT_CONFIGURED','Autorisation bancaire explicite et rattachement Stripe valides requis.')
     try {const result=await stripeVerificationProvider(getStripe(),config).check(permission,bank);res.json({...result,checkedAt:new Date().toISOString()})}
     catch(error){throw problem(error.precheck?error.code:'PROVIDER_UNAVAILABLE',error.precheck?error.message:'Prestataire indisponible. Aucun virement exécuté.',503)}
   }))
-  app.post('/api/admin/payout-verification/:testId/authorize-retry',auth,admin,route(guard),limited,wrap(async(req,res)=>{
-    if(!config.approvers.includes(req.userId))throw problem('FORBIDDEN','Autorisation administrative explicite requise.',403)
+  app.post('/api/admin/payout-verification/:testId/authorize-retry',auth,admin,route(guard),administrative('canAuthorizeRetry'),limited,wrap(async(req,res)=>{
     z.object({}).strict().parse(req.body)
     const test=(await pool.query('SELECT * FROM payout_verification_tests WHERE id=$1 AND environment=$2',[uuid.parse(req.params.testId),config.environment])).rows[0]
     if(!test)throw problem('NOT_FOUND','Demande introuvable.',404)
     res.json({test:await service.start(test.superhost_id,{retry:true,approvedBy:req.userId,authIssuedAt:req.authIssuedAt})})
   }))
-  app.get('/api/admin/payout-verification/supervision',auth,admin,route(guard),wrap(async(req,res)=>{
+  app.get('/api/admin/payout-verification/supervision',auth,admin,route(guard),administrative('canSupervise'),wrap(async(req,res)=>{
     const status=z.enum(['NOT_TESTED','PROCESSING','PENDING','SUCCEEDED','FAILED','RECONCILIATION_REQUIRED','REVERSED']).optional().parse(req.query.status)
     const result=await pool.query(`SELECT t.id,t.superhost_id,u.full_name,t.status,t.amount_cents,t.environment,t.provider_payout_id,t.succeeded_at,t.failure_message,t.reconciliation_status,t.bank_last4 FROM payout_verification_tests t JOIN users u ON u.id=t.superhost_id WHERE ($1::text IS NULL OR t.status=$1) ORDER BY t.requested_at DESC LIMIT 500`,[status||null]);res.json({tests:result.rows})
   }))
-  app.put('/api/admin/payout-verification/permissions/:userId',auth,admin,route(guard),limited,wrap(async(req,res)=>{
-    if(!config.approvers.includes(req.userId))throw problem('FORBIDDEN','Autorisation réservée aux responsables explicitement désignés par la plateforme.',403)
+  app.put('/api/admin/payout-verification/permissions/:userId',auth,admin,route(guard),administrative('canApprove'),limited,wrap(async(req,res)=>{
     const target=uuid.parse(req.params.userId)
     const input=z.object({bankAccountId:uuid,providerAccountId:z.string().regex(/^acct_[A-Za-z0-9]+$/),providerBankId:z.string().regex(/^ba_[A-Za-z0-9]+$/),fundingAccount:z.string().trim().min(1).max(160),accountingPolicyReference:z.string().trim().min(1).max(160),enabled:z.boolean()}).strict().parse(req.body)
-    const bank=(await pool.query("SELECT b.* FROM account_payout_methods b JOIN users u ON u.id=b.user_id WHERE b.id=$1 AND b.user_id=$2 AND b.status='active' AND u.role='superhost' AND u.is_active AND u.email_verified_at IS NOT NULL",[input.bankAccountId,target])).rows[0]
+    const targetUser=await payoutVerificationUser(pool,target)
+    if(!payoutVerificationAccess(targetUser,config).canViewOwn)throw problem('FORBIDDEN','Le bénéficiaire doit être administrateur ou superhôte, actif et vérifié.',403)
+    const bank=(await pool.query("SELECT b.* FROM account_payout_methods b WHERE b.id=$1 AND b.user_id=$2 AND b.status='active'",[input.bankAccountId,target])).rows[0]
     if(!bank)throw problem('BANK_MISSING','Compte bancaire bénéficiaire introuvable.')
     const permission={provider_account_id:input.providerAccountId,provider_bank_id:input.providerBankId}
     try {await stripeVerificationProvider(getStripe(),config).check(permission,bank)}catch(error){throw problem(error.precheck?error.code:'PROVIDER_UNAVAILABLE',error.precheck?error.message:'Le rattachement ne peut pas être vérifié auprès de Stripe.',503)}

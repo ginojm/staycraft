@@ -2,7 +2,7 @@
 
 ## État et architecture
 
-Le module s’ajoute à Paramètres → Configuration des virements (Superhôte).
+Le module s’ajoute à Paramètres → Configuration des virements (Administrateur ou Superhôte).
 Le module historique `payouts` reste un registre de versements : il ne réalise pas
 de virement Stripe. Les comptes `account_payout_methods` restent chiffrés et
 seules les terminaisons IBAN/BIC sont exposées. Leur présence n’équivaut jamais
@@ -15,7 +15,7 @@ modifie pas le circuit d’encaissement des réservations.
 
 Le circuit implémenté est :
 
-1. Authentification Superhôte actif avec e-mail vérifié, et autorisation explicite
+1. Authentification Administrateur ou Superhôte actif avec e-mail vérifié, et autorisation explicite
    de la plateforme enregistrée pour cet environnement et cette banque.
 2. Vérification du compte connecté et de son compte externe : versements autorisés,
    capacité transfers active, pas de motif de désactivation, banque
@@ -46,7 +46,7 @@ ou exécution automatique au démarrage, aux migrations, builds ou déploiements
 | PAYOUT_TEST_OWN_FUNDS_APPROVED | false | Approbation explicite du financement par fonds propres |
 | PAYOUT_TEST_BUDGET_CENTS | 0 | Plafond global des montants et réserves de frais |
 | PAYOUT_TEST_MAX_FEE_CENTS | 0 | Réserve de frais par demande, selon tarification approuvée |
-| PAYOUT_TEST_APPROVER_IDS | vide | UUID des Superhôtes habilités par l’exploitant à approuver les bénéficiaires |
+| PAYOUT_TEST_APPROVER_IDS | vide | UUID des administrateurs ou Superhôtes explicitement habilités à superviser et approuver les bénéficiaires |
 
 Local (`APP_ENV=development`) : simulation uniquement, même si d’autres flags
 sont activés. Staging : Stripe test seulement, aucune clé live. Production : Stripe
@@ -87,14 +87,14 @@ Migration additive : `046_payout_verification.sql`, aucune migration historique 
 
 - `payout_verification_permissions` : bénéficiaire, banque, compte connecté/externe,
   approbateur, environnement, références de financement et comptabilité.
-- `payout_verification_tests` : une demande par Superhôte/environnement, montant et
+- `payout_verification_tests` : une demande par bénéficiaire administrateur ou Superhôte/environnement, montant et
   devise contraints, clés d’idempotence, références, statuts, frais et verrou de succès.
 - `payout_verification_audit` : piste d’audit des décisions et transitions, sans IBAN.
 - `payout_verification_events` : déduplication persistante des événements Stripe.
 
 Une réussite remplit `succeeded_at` et `success_locked_at`. Un trigger interdit
 l’effacement de ce verrou et la suppression de l’historique ; une contrainte unique
-interdit plusieurs droits de test en Production pour un Superhôte. Changer de banque,
+interdit plusieurs droits de test en Production pour un même bénéficiaire. Changer de banque,
 se déconnecter, redémarrer, redéployer ou recevoir un retour de fonds ne réinitialise rien.
 Les autorisations ne sont jamais déduites automatiquement des baux ou profils fiscaux.
 
@@ -150,7 +150,7 @@ Une simulation est explicitement marquée comme telle dans l’interface et les 
 
 ## Routes
 
-Toutes les routes suivantes exigent un Superhôte actif et vérifié ; les mutations
+Toutes les routes suivantes exigent un administrateur ou Superhôte actif et vérifié ; les mutations
 sont limitées à 8 requêtes/15 minutes par utilisateur. Les montants libres, bénéficiaires
 et champs inattendus sont refusés sur les demandes de virement.
 
@@ -164,6 +164,39 @@ et champs inattendus sont refusés sur les demandes de virement.
 - POST `/api/admin/payout-verification/:testId/authorize-retry` : approbateurs désignés, pré-échec sans mouvement uniquement.
 - POST `/api/stripe/webhook` : endpoint existant, signature obligatoire, événements Connect et Checkout.
 
+### Séparation des droits administratifs et personnels
+
+La politique commune est définie dans `server/payout-verification-access.js`,
+en réutilisant `isPrivilegedUser` et les rôles existants de `config.js` : `admin`
+et `superhost`. Les rôles `host` et `user`, les comptes désactivés et les comptes
+sans e-mail vérifié sont refusés. Aucun rôle n’est déduit d’une adresse e-mail,
+des données envoyées par le frontend ou d’une simple déclaration du compte.
+
+| Droit | Condition supplémentaire |
+| --- | --- |
+| A. Consulter sa configuration, vérifier sa banque, rapprocher sa demande | Identité connectée : aucune sélection d’un autre bénéficiaire dans ces routes |
+| B. Exécuter son virement de vérification | Permission bancaire explicite, banque personnelle, approbateur actuellement habilité, mode/environnement, flags, session récente, plafond et contrôles Stripe |
+| C. Superviser les demandes d’autres bénéficiaires | UUID dans `PAYOUT_TEST_APPROVER_IDS`, en plus du rôle privilégié actif et vérifié |
+| D. Autoriser les bénéficiaires et rattachements Stripe | Même habilitation explicite ; cible admin/superhost active et vérifiée, banque appartenant à la cible |
+| E. Autoriser exceptionnellement une nouvelle tentative | Même habilitation explicite ; uniquement les pré-échecs sans mouvement déjà autorisés par le service |
+
+Le rôle `admin` seul ne donne donc **ni autorisation de virement ni droit de
+supervision bancaire inter-comptes**. Un administrateur bénéficiaire peut consulter
+son compte sans appartenir à la liste des approbateurs. Le frontend ne charge le
+tableau de supervision que si l’API annonce `canSupervise=true`, et masque les
+actions de configuration/reprise selon `canApprove` et `canAuthorizeRetry`.
+
+Les champs historiques `superhost_id` restent inchangés : ils désignent ici le
+bénéficiaire, qui peut conserver le rôle `admin`. Aucun changement de rôle ni
+aucune migration des données existantes n’est nécessaire. Les permissions enregistrées
+par un approbateur `admin` actif, vérifié et désigné sont reconnues, sans permettre
+à un administrateur non désigné de s’accorder lui-même cette autorisation.
+
+L’API distingue les motifs d’inéligibilité : banque manquante, absence d’autorisation
+explicite, absence de rattachement Stripe, virement désactivé et test déjà effectué.
+Le contrôle de lecture personnel ne renvoie plus « Superhôte autorisé requis »
+pour un administrateur actif et vérifié.
+
 Le module ne gère pas l’onboarding d’un nouveau compte Connect. Il faut configurer
 le compte existant via Stripe avant toute activation réelle. Les tests emploient
 des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
@@ -175,9 +208,11 @@ des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 - [Adaptateur Stripe](../server/payout-verification-provider.js)
 - [Service, états et routes](../server/payout-verification.js)
 - [Tests isolés](../server/payout-verification.test.js)
+- [Politique d’autorisation commune](../server/payout-verification-access.js)
+- [Tests de la politique](../server/payout-verification-access.test.js)
 - [Enregistrement des routes et webhook](../server/index.js)
 - [Notification e-mail](../server/mail.js)
-- [Écran Superhôte](../src/PayoutVerification.tsx)
+- [Écran personnel et supervision conditionnelle](../src/PayoutVerification.tsx)
 - [Styles responsives](../src/payout-verification.css)
 - [Navigation Paramètres](../src/Settings.tsx)
 - [Confirmation commune](../src/ConfirmDialog.tsx)
@@ -188,7 +223,9 @@ des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 ## Validation de développement
 
 - Node.js 24.24.0 et PostgreSQL 17.12 dans les conteneurs isolés.
-- Suite complète : 57 tests, zéro échec et zéro test ignoré, répétée trois fois.
+- Suite complète après correction des autorisations : 60 tests, zéro échec et zéro test ignoré.
+- Cas ajoutés : accès admin/superhost, refus des autres profils et des comptes inactifs/non vérifiés,
+  permissions bancaires séparées, supervision réservée, approbateur admin, isolation et conservation du rôle admin.
 - Compilation TypeScript/Vite, audit npm de production, contrôle du diff,
   validation Compose et construction de l’image Docker Node.js 24.
 - Vérification navigateur sur une base UI dédiée : banque masquée, confirmation

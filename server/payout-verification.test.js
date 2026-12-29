@@ -14,7 +14,8 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     await admin.query(`CREATE DATABASE "${database}"`)
     const url=new URL(process.env.TEST_DATABASE_URL);url.pathname=`/${database}`
     const approver=randomUUID()
-    const env={...process.env,DATABASE_URL:url.href,APP_ENV:'staging',STRIPE_MODE:'test',ENABLE_STRIPE_PAYMENTS:'true',ENABLE_PAYOUTS:'true',ENABLE_PAYOUT_TEST:'true',PAYOUT_TEST_OWN_FUNDS_APPROVED:'true',PAYOUT_TEST_BUDGET_CENTS:'100000',PAYOUT_TEST_MAX_FEE_CENTS:'0',PAYOUT_TEST_APPROVER_IDS:approver,STRIPE_SECRET_KEY:'sk_test_mock_only',STRIPE_PUBLISHABLE_KEY:'pk_test_mock_only',STRIPE_WEBHOOK_SECRET:'whsec_mock_only',ENABLE_CALENDAR_SYNC:'false',ENABLE_SCHEDULED_MESSAGES:'false',JWT_SECRET:'payout_isolated_secret_not_for_real_use_123456789',NODE_ENV:'test',STAYCRAFT_TEST_NO_LISTEN:'1'}
+    const adminApprover=randomUUID()
+    const env={...process.env,DATABASE_URL:url.href,APP_ENV:'staging',STRIPE_MODE:'test',ENABLE_STRIPE_PAYMENTS:'true',ENABLE_PAYOUTS:'true',ENABLE_PAYOUT_TEST:'true',PAYOUT_TEST_OWN_FUNDS_APPROVED:'true',PAYOUT_TEST_BUDGET_CENTS:'100000',PAYOUT_TEST_MAX_FEE_CENTS:'0',PAYOUT_TEST_APPROVER_IDS:`${approver},${adminApprover}`,STRIPE_SECRET_KEY:'sk_test_mock_only',STRIPE_PUBLISHABLE_KEY:'pk_test_mock_only',STRIPE_WEBHOOK_SECRET:'whsec_mock_only',ENABLE_CALENDAR_SYNC:'false',ENABLE_SCHEDULED_MESSAGES:'false',JWT_SECRET:'payout_isolated_secret_not_for_real_use_123456789',NODE_ENV:'test',STAYCRAFT_TEST_NO_LISTEN:'1'}
     const migrate=spawnSync(process.execPath,['server/migrate.js'],{env,encoding:'utf8'});assert.equal(migrate.status,0,migrate.stderr)
     Object.assign(process.env,env)
     db=(await import('./db.js')).pool
@@ -22,12 +23,13 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const {payoutVerificationConfig,verificationExecutionAllowed}=await import('./payout-verification-config.js')
     const {stripeVerificationProvider}=await import('./payout-verification-provider.js')
     assert.equal(payoutVerificationConfig({}).enabled,false)
-    const config={environment:'production',stripeMode:'live',enabled:true,payoutsEnabled:true,paymentsEnabled:true,ownFundsApproved:true,budgetCents:10000,maxFeeCents:0,approvers:[approver]}
+    const config={environment:'production',stripeMode:'live',enabled:true,payoutsEnabled:true,paymentsEnabled:true,ownFundsApproved:true,budgetCents:10000,maxFeeCents:0,approvers:[approver,adminApprover]}
     for(const field of ['enabled','payoutsEnabled','paymentsEnabled','ownFundsApproved'])assert.equal(verificationExecutionAllowed({...config,[field]:false}),false)
     assert.equal(verificationExecutionAllowed({...config,environment:'staging'}),false)
     assert.equal(verificationExecutionAllowed({...config,environment:'development'}),false)
-    const makeUser=async(role='superhost',id=randomUUID())=>{await db.query('INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,$2,$3,$4,true,now())',[id,'Isolated payout user',`${id}@example.invalid`,role]);return id}
+    const makeUser=async(role='superhost',id=randomUUID(),{active=true,verified=true}={})=>{await db.query('INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,$2,$3,$4,$5,CASE WHEN $6 THEN now() ELSE NULL END)',[id,'Isolated payout user',`${id}@example.invalid`,role,active,verified]);return id}
     await makeUser('superhost',approver)
+    await makeUser('admin',adminApprover)
     const bank=async(user)=> (await db.query(`INSERT INTO account_payout_methods (user_id,holder_name,iban_ciphertext,bic_ciphertext,iban_last4,bic_last4,bank_country,is_default) VALUES ($1,'Test owner','test-encrypted-iban','test-encrypted-bic','6789','ABCD','FR',true) RETURNING *`,[user])).rows[0]
     const authorize=async(user,bankRow,environment='production')=>db.query(`INSERT INTO payout_verification_permissions (superhost_id,environment,bank_account_id,provider_account_id,provider_bank_id,funding_account,accounting_policy_reference,approved_by,enabled) VALUES ($1,$2,$3,$4,'ba_isolated','TEST_ONLY_FUNDS','ISOLATED_POLICY',$5,true)`,[user,environment,bankRow.id,`acct_${user.replaceAll('-','')}`,approver])
     let transfers=0,payouts=0,notices=0,mode='normal',payoutState='pending'
@@ -41,6 +43,8 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     }
     const service=createPayoutVerificationService({db,config,getProvider:()=>provider,notify:async()=>{notices++;return true}})
     const recent={authIssuedAt:Math.floor(Date.now()/1000)}
+    const principalAdmin=await makeUser('admin'),principalBank=await bank(principalAdmin)
+    await assert.rejects(service.start(principalAdmin,recent),error=>error.code==='NOT_AUTHORIZED')
     const user=await makeUser();const b=await bank(user);await authorize(user,b)
     await assert.rejects(service.start(user,{authIssuedAt:1}),error=>error.code==='RECENT_AUTH_REQUIRED')
     const results=await Promise.allSettled(Array.from({length:8},()=>service.start(user,recent)))
@@ -129,7 +133,17 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     await assert.rejects(adapter.check({},b),error=>error.code==='BANK_NOT_VERIFIED')
     // Real Express authorization, immutable body and authenticated webhook integration.
     const server=await import('./index.js');stop=server.stopBackgroundTasksForTests
-    const apiMock={...adapterMock,webhooks:{constructEvent:(_body,signature)=>{if(signature!=='valid')throw new Error('invalid signature');return {id:'evt_ignored',type:'payout.created',livemode:false,data:{object:{metadata:{}}}}}}}
+    let apiTransfers=0,apiPayouts=0
+    const apiMock={...adapterMock,
+      accounts:{retrieve:async()=>({payouts_enabled:true,capabilities:{transfers:'active'}}),retrieveExternalAccount:async()=>({object:'bank_account',status:'verified',currency:'eur',last4:'6789',country:'FR'})},
+      balance:{retrieve:async()=>({livemode:false,available:[{currency:'eur',amount:100000}]})},
+      transfers:{create:async(data)=>{apiTransfers++;assert.equal(data.amount,50);assert.equal(data.currency,'eur');return {id:`tr_api_${randomUUID()}`}}},
+      payouts:{create:async(data,options)=>{apiPayouts++;assert.equal(data.amount,50);assert.equal(data.currency,'eur');assert.equal(data.statement_descriptor,'FOYALSTAYS.FR');assert.ok(options.stripeAccount.startsWith('acct_'));return {id:`po_api_${randomUUID()}`,status:'pending'}}},
+      webhooks:{constructEvent:(_body,signature)=>{
+        if(signature!=='valid')throw new Error('invalid signature')
+        return {id:'evt_ignored',type:'payout.created',livemode:false,data:{object:{metadata:{}}}}
+      }},
+    }
     server.setStripeClientForTests(apiMock)
     server.setPayoutVerificationNotifierForTests(async()=>true)
     api=server.app.listen(0,'127.0.0.1');await new Promise(resolve=>api.once('listening',resolve))
@@ -146,6 +160,55 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     assert.equal((await request('/simulate','POST',{outcome:'success'})).status,201)
     assert.equal((await request('/simulate','POST',{outcome:'success'})).status,409)
     assert.equal((await request('/supervision')).status,200)
+    const beneficiary=await makeUser(),beneficiaryBank=await bank(beneficiary)
+    const adminWithoutBank=await makeUser('admin')
+    const bankMissing=await (await request('','GET',null,adminWithoutBank)).json()
+    assert.equal(bankMissing.bank,null);assert.ok(bankMissing.eligibility.includes('Compte bancaire manquant'))
+    const adminSnapshot=await (await request('','GET',null,principalAdmin)).json()
+    assert.equal(adminSnapshot.bank.id,principalBank.id);assert.equal(adminSnapshot.canExecute,false)
+    assert.equal(adminSnapshot.canApprove,false);assert.equal(adminSnapshot.canAuthorizeRetry,false);assert.equal(adminSnapshot.canSupervise,false)
+    assert.ok(adminSnapshot.eligibilityReasons.some(reason=>reason.includes('autorisation bancaire explicite')))
+    assert.ok(adminSnapshot.eligibilityReasons.some(reason=>reason.includes('Aucun compte Stripe')))
+    const beneficiarySnapshot=await (await request(`?userId=${principalAdmin}`,'GET',null,beneficiary)).json()
+    assert.equal(beneficiarySnapshot.bank.id,beneficiaryBank.id)
+    assert.equal(beneficiarySnapshot.canSupervise,false);assert.equal(beneficiarySnapshot.canApprove,false)
+    assert.ok(!JSON.stringify(beneficiarySnapshot).includes(principalBank.id))
+    assert.equal((await request('/supervision','GET',null,beneficiary)).status,403)
+    assert.equal((await request('/supervision','GET',null,principalAdmin)).status,403)
+    assert.equal((await request('/supervision','GET',null,adminApprover)).status,200)
+    const testPath=`/${payload.test?.id||randomUUID()}/authorize-retry`
+    for(const id of [beneficiary,principalAdmin]) {
+      assert.equal((await request(testPath,'POST',{},id)).status,403)
+      assert.equal((await request(`/permissions/${principalAdmin}`,'PUT',{},id)).status,403)
+    }
+    const inactiveAdmin=await makeUser('admin',randomUUID(),{active:false})
+    const unverifiedAdmin=await makeUser('admin',randomUUID(),{verified:false})
+    const hostAccount=await makeUser('host')
+    const routes=[['','GET'],['','POST'],['/simulate','POST'],['/reconcile','POST'],['/check','POST'],['/supervision','GET'],[`/permissions/${principalAdmin}`,'PUT'],[testPath,'POST']]
+    for(const id of [ordinary,hostAccount,inactiveAdmin,unverifiedAdmin])for(const [path,method] of routes)assert.equal((await request(path,method,method==='GET'?null:{},id)).status,403)
+    assert.equal((await request('','POST',{},principalAdmin)).status,403)
+    assert.equal((await request('/check','POST',{},principalAdmin)).status,409)
+    assert.equal((await request('/reconcile','POST',{},principalAdmin)).status,404)
+    assert.equal(apiTransfers,0);assert.equal(apiPayouts,0)
+    const permissionInput={bankAccountId:principalBank.id,providerAccountId:`acct_${principalAdmin.replaceAll('-','')}`,providerBankId:'ba_isolated',fundingAccount:'ISOLATED_FUNDS',accountingPolicyReference:'ISOLATED_ADMIN_POLICY',enabled:true}
+    assert.equal((await request(`/permissions/${principalAdmin}`,'PUT',{...permissionInput,bankAccountId:beneficiaryBank.id},adminApprover)).status,409)
+    assert.equal((await request(`/permissions/${principalAdmin}`,'PUT',permissionInput,adminApprover)).status,200)
+    const eligibleAdmin=await (await request('','GET',null,principalAdmin)).json()
+    assert.equal(eligibleAdmin.canExecute,true)
+    assert.equal((await request('','POST',{amount:500},principalAdmin)).status,400)
+    const adminExecution=await request('','POST',{},principalAdmin)
+    assert.equal(adminExecution.status,201)
+    const adminTest=(await adminExecution.json()).test
+    assert.equal(adminTest.amount_cents,50);assert.equal(adminTest.environment,'staging');assert.equal(adminTest.status,'PENDING')
+    assert.equal(apiTransfers,1);assert.equal(apiPayouts,1)
+    assert.equal((await db.query('SELECT role FROM users WHERE id=$1',[principalAdmin])).rows[0].role,'admin')
+    assert.equal((await request('','POST',{},principalAdmin)).status,409)
+    assert.equal(apiTransfers,1)
+    const adminSimulation=await makeUser('admin');await bank(adminSimulation)
+    assert.equal((await request('/simulate','POST',{outcome:'success'},adminSimulation)).status,201)
+    assert.equal((await request('/simulate','POST',{outcome:'success'},adminSimulation)).status,409)
+    const lockedAdmin=await (await request('','GET',null,adminSimulation)).json()
+    assert.ok(lockedAdmin.eligibility.includes('déjà été effectué'));assert.equal(lockedAdmin.canExecute,false)
     assert.equal((await fetch(`${base}/api/stripe/webhook`,{method:'POST',headers:{'content-type':'application/json','stripe-signature':'invalid'},body:'{}'})).status,400)
     assert.equal((await fetch(`${base}/api/stripe/webhook`,{method:'POST',headers:{'content-type':'application/json','stripe-signature':'valid'},body:'{}'})).status,200)
   }finally{
