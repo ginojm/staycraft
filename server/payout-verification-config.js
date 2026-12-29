@@ -6,7 +6,7 @@ export function payoutVerificationConfig(env=process.env) {
   if(!Number.isSafeInteger(budget)||budget<0||!Number.isSafeInteger(fee)||fee<0)throw new Error('Invalid payout verification budget')
   return {
     environment:env.APP_ENV||'development', stripeMode:env.STRIPE_MODE||'disabled',
-    enabled:parseBoolean(env.ENABLE_PAYOUT_TEST,false), payoutsEnabled:parseBoolean(env.ENABLE_PAYOUTS,false),
+    enabled:parseBoolean(env.ENABLE_PAYOUT_TEST,false),
     paymentsEnabled:parseBoolean(env.ENABLE_STRIPE_PAYMENTS,false),
     ownFundsApproved:parseBoolean(env.PAYOUT_TEST_OWN_FUNDS_APPROVED,false),
     budgetCents:budget,maxFeeCents:fee,
@@ -14,6 +14,8 @@ export function payoutVerificationConfig(env=process.env) {
   }
 }
 export function verificationExecutionAllowed(config) {
-  return config.enabled&&config.payoutsEnabled&&config.paymentsEnabled&&config.ownFundsApproved&&config.budgetCents>=50+config.maxFeeCents&&
+  // Dedicated own-funds verification permission, NOT ordinary owner payouts.
+  // ENABLE_PAYOUTS remains enforced independently by config.js / payouts.js.
+  return config.enabled&&config.paymentsEnabled&&config.ownFundsApproved&&config.approvers?.length>0&&config.budgetCents>=50+config.maxFeeCents&&
     ((config.environment==='production'&&config.stripeMode==='live')||(config.environment==='staging'&&config.stripeMode==='test'))
 }

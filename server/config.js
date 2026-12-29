@@ -76,6 +76,12 @@ export const trustedProxy = process.env.TRUSTED_PROXY_IP?.trim() || ''
 export const { stripeMode, enableStripePayments, enableScheduledMessages, scheduledConfirmationsNotBefore, scheduledConfirmationConfigError, enablePayouts, enableAirbnbSync } = config
 export const calendarSync = config.calendarSync
 export const privilegedRoles = new Set(['admin', 'superhost'])
+// Canonical business profile: Superhôte is the UI label for technical role admin.
+// privilegedRoles above remains a legacy compatibility policy in other modules.
+export const superhostRole = 'admin'
+export function isSuperhostUser(user) {
+  return Boolean(user?.is_active && user?.email_verified_at && user.role === superhostRole)
+}
 
 export function isPrivilegedUser(user) {
   return Boolean(user?.is_active && user?.email_verified_at && privilegedRoles.has(user.role))

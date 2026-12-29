@@ -15,7 +15,7 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const url=new URL(process.env.TEST_DATABASE_URL);url.pathname=`/${database}`
     const approver=randomUUID()
     const adminApprover=randomUUID()
-    const env={...process.env,DATABASE_URL:url.href,APP_ENV:'staging',STRIPE_MODE:'test',ENABLE_STRIPE_PAYMENTS:'true',ENABLE_PAYOUTS:'true',ENABLE_PAYOUT_TEST:'true',PAYOUT_TEST_OWN_FUNDS_APPROVED:'true',PAYOUT_TEST_BUDGET_CENTS:'100000',PAYOUT_TEST_MAX_FEE_CENTS:'0',PAYOUT_TEST_APPROVER_IDS:`${approver},${adminApprover}`,STRIPE_SECRET_KEY:'sk_test_mock_only',STRIPE_PUBLISHABLE_KEY:'pk_test_mock_only',STRIPE_WEBHOOK_SECRET:'whsec_mock_only',ENABLE_CALENDAR_SYNC:'false',ENABLE_SCHEDULED_MESSAGES:'false',JWT_SECRET:'payout_isolated_secret_not_for_real_use_123456789',NODE_ENV:'test',STAYCRAFT_TEST_NO_LISTEN:'1'}
+    const env={...process.env,DATABASE_URL:url.href,APP_ENV:'staging',STRIPE_MODE:'test',ENABLE_STRIPE_PAYMENTS:'true',ENABLE_PAYOUTS:'false',ENABLE_PAYOUT_TEST:'true',PAYOUT_TEST_OWN_FUNDS_APPROVED:'true',PAYOUT_TEST_BUDGET_CENTS:'100000',PAYOUT_TEST_MAX_FEE_CENTS:'0',PAYOUT_TEST_APPROVER_IDS:`${approver},${adminApprover}`,STRIPE_SECRET_KEY:'sk_test_mock_only',STRIPE_PUBLISHABLE_KEY:'pk_test_mock_only',STRIPE_WEBHOOK_SECRET:'whsec_mock_only',ENABLE_CALENDAR_SYNC:'false',ENABLE_SCHEDULED_MESSAGES:'false',JWT_SECRET:'payout_isolated_secret_not_for_real_use_123456789',NODE_ENV:'test',STAYCRAFT_TEST_NO_LISTEN:'1'}
     const migrate=spawnSync(process.execPath,['server/migrate.js'],{env,encoding:'utf8'});assert.equal(migrate.status,0,migrate.stderr)
     Object.assign(process.env,env)
     db=(await import('./db.js')).pool
@@ -23,12 +23,14 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const {payoutVerificationConfig,verificationExecutionAllowed}=await import('./payout-verification-config.js')
     const {stripeVerificationProvider}=await import('./payout-verification-provider.js')
     assert.equal(payoutVerificationConfig({}).enabled,false)
-    const config={environment:'production',stripeMode:'live',enabled:true,payoutsEnabled:true,paymentsEnabled:true,ownFundsApproved:true,budgetCents:10000,maxFeeCents:0,approvers:[approver,adminApprover]}
-    for(const field of ['enabled','payoutsEnabled','paymentsEnabled','ownFundsApproved'])assert.equal(verificationExecutionAllowed({...config,[field]:false}),false)
+    const config={environment:'production',stripeMode:'live',enabled:true,paymentsEnabled:true,ownFundsApproved:true,budgetCents:10000,maxFeeCents:0,approvers:[approver,adminApprover]}
+    for(const field of ['enabled','paymentsEnabled','ownFundsApproved'])assert.equal(verificationExecutionAllowed({...config,[field]:false}),false)
+    assert.equal(verificationExecutionAllowed({...config,payoutsEnabled:false}),true)
+    assert.equal(verificationExecutionAllowed({...config,approvers:[]}),false)
     assert.equal(verificationExecutionAllowed({...config,environment:'staging'}),false)
     assert.equal(verificationExecutionAllowed({...config,environment:'development'}),false)
-    const makeUser=async(role='superhost',id=randomUUID(),{active=true,verified=true}={})=>{await db.query('INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,$2,$3,$4,$5,CASE WHEN $6 THEN now() ELSE NULL END)',[id,'Isolated payout user',`${id}@example.invalid`,role,active,verified]);return id}
-    await makeUser('superhost',approver)
+    const makeUser=async(role='admin',id=randomUUID(),{active=true,verified=true}={})=>{await db.query('INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,$2,$3,$4,$5,CASE WHEN $6 THEN now() ELSE NULL END)',[id,'Isolated payout user',`${id}@example.invalid`,role,active,verified]);return id}
+    await makeUser('admin',approver)
     await makeUser('admin',adminApprover)
     const bank=async(user)=> (await db.query(`INSERT INTO account_payout_methods (user_id,holder_name,iban_ciphertext,bic_ciphertext,iban_last4,bic_last4,bank_country,is_default) VALUES ($1,'Test owner','test-encrypted-iban','test-encrypted-bic','6789','ABCD','FR',true) RETURNING *`,[user])).rows[0]
     const authorize=async(user,bankRow,environment='production')=>db.query(`INSERT INTO payout_verification_permissions (superhost_id,environment,bank_account_id,provider_account_id,provider_bank_id,funding_account,accounting_policy_reference,approved_by,enabled) VALUES ($1,$2,$3,$4,'ba_isolated','TEST_ONLY_FUNDS','ISOLATED_POLICY',$5,true)`,[user,environment,bankRow.id,`acct_${user.replaceAll('-','')}`,approver])
@@ -101,6 +103,15 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const noBudget=createPayoutVerificationService({db,config:{...config,budgetCents:50},getProvider:()=>provider})
     const budgetUser=await makeUser();const budgetBank=await bank(budgetUser);await authorize(budgetUser,budgetBank)
     await assert.rejects(noBudget.start(budgetUser,recent),error=>error.code==='BUDGET_EXCEEDED')
+    const reservedBeforeRace=(await db.query("SELECT count(*)::int AS count FROM payout_verification_tests WHERE environment='production' AND provider='stripe'")).rows[0].count
+    const oneRemaining=createPayoutVerificationService({db,config:{...config,budgetCents:(reservedBeforeRace+1)*50},getProvider:()=>provider})
+    const raceUsers=[await makeUser(),await makeUser()]
+    for(const id of raceUsers)await authorize(id,await bank(id))
+    const transfersBeforeRace=transfers
+    const budgetRace=await Promise.allSettled(raceUsers.map(id=>oneRemaining.start(id,recent)))
+    assert.equal(budgetRace.filter(result=>result.status==='fulfilled').length,1)
+    assert.equal(budgetRace.filter(result=>result.status==='rejected'&&result.reason.code==='BUDGET_EXCEEDED').length,1)
+    assert.equal(transfers,transfersBeforeRace+1)
     const unauthorized=await makeUser();await bank(unauthorized)
     await assert.rejects(service.start(unauthorized,recent),error=>error.code==='NOT_AUTHORIZED')
     await assert.rejects(service.start(await makeUser('host'),recent),error=>error.code==='FORBIDDEN')
@@ -200,6 +211,13 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     assert.equal(adminExecution.status,201)
     const adminTest=(await adminExecution.json()).test
     assert.equal(adminTest.amount_cents,50);assert.equal(adminTest.environment,'staging');assert.equal(adminTest.status,'PENDING')
+    assert.equal(apiTransfers,1);assert.equal(apiPayouts,1)
+    const ordinaryPayouts=await fetch(`${base}/api/admin/payouts`,{headers:{authorization:`Bearer ${token(approver)}`}})
+    assert.equal(ordinaryPayouts.status,200)
+    assert.equal((await ordinaryPayouts.json()).capabilities.canExecute,false)
+    const ordinaryWrite=await fetch(`${base}/api/admin/payouts`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token(approver)}`},body:JSON.stringify({payments:[]})})
+    assert.equal(ordinaryWrite.status,503)
+    assert.equal((await db.query('SELECT count(*)::int AS count FROM payouts')).rows[0].count,0)
     assert.equal(apiTransfers,1);assert.equal(apiPayouts,1)
     assert.equal((await db.query('SELECT role FROM users WHERE id=$1',[principalAdmin])).rows[0].role,'admin')
     assert.equal((await request('','POST',{},principalAdmin)).status,409)

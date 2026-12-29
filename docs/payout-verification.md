@@ -2,7 +2,7 @@
 
 ## État et architecture
 
-Le module s’ajoute à Paramètres → Configuration des virements (Administrateur ou Superhôte).
+Le module s’ajoute à Paramètres → Configuration des virements (profil fonctionnel **Superhôte**, rôle technique **admin**).
 Le module historique `payouts` reste un registre de versements : il ne réalise pas
 de virement Stripe. Les comptes `account_payout_methods` restent chiffrés et
 seules les terminaisons IBAN/BIC sont exposées. Leur présence n’équivaut jamais
@@ -15,7 +15,7 @@ modifie pas le circuit d’encaissement des réservations.
 
 Le circuit implémenté est :
 
-1. Authentification Administrateur ou Superhôte actif avec e-mail vérifié, et autorisation explicite
+1. Authentification d’un profil Superhôte (rôle technique admin) actif avec e-mail vérifié, et autorisation explicite
    de la plateforme enregistrée pour cet environnement et cette banque.
 2. Vérification du compte connecté et de son compte externe : versements autorisés,
    capacité transfers active, pas de motif de désactivation, banque
@@ -41,17 +41,25 @@ ou exécution automatique au démarrage, aux migrations, builds ou déploiements
 | Variable serveur | Défaut | Usage |
 | --- | --- | --- |
 | ENABLE_PAYOUT_TEST | false | Autorisation dédiée du test |
-| ENABLE_PAYOUTS | false | Protection globale existante, impérative |
+| ENABLE_PAYOUTS | false | Versements ordinaires uniquement ; reste false et n’est pas une condition du test dédié |
 | ENABLE_STRIPE_PAYMENTS | false | Protection Stripe existante, impérative |
 | PAYOUT_TEST_OWN_FUNDS_APPROVED | false | Approbation explicite du financement par fonds propres |
 | PAYOUT_TEST_BUDGET_CENTS | 0 | Plafond global des montants et réserves de frais |
 | PAYOUT_TEST_MAX_FEE_CENTS | 0 | Réserve de frais par demande, selon tarification approuvée |
-| PAYOUT_TEST_APPROVER_IDS | vide | UUID des administrateurs ou Superhôtes explicitement habilités à superviser et approuver les bénéficiaires |
+| PAYOUT_TEST_APPROVER_IDS | vide | UUID des comptes de rôle admin explicitement habilités à superviser et approuver les bénéficiaires |
 
 Local (`APP_ENV=development`) : simulation uniquement, même si d’autres flags
 sont activés. Staging : Stripe test seulement, aucune clé live. Production : Stripe
 live seulement, tous les contrôles requis. Une simulation en production est refusée.
 Les contrôles existants de `config.js` restent inchangés.
+
+Le test possède une politique indépendante : `ENABLE_PAYOUT_TEST`, paiements
+Stripe actifs dans le bon mode, approbation des fonds propres, budget suffisant
+pour 50 centimes + réserve de frais et au moins un responsable désigné. Les
+permissions bancaires, contrôles Connect, session récente et verrou restent
+ensuite obligatoires. `ENABLE_PAYOUTS=false` ne bloque pas cette opération limitée
+et ne devient jamais true du fait de son activation. Les routes ordinaires
+`POST /api/admin/payouts` restent bloquées, y compris si le test dédié est autorisé.
 
 Procédure d’activation Production (à effectuer séparément, **pas pendant le développement**) :
 
@@ -75,7 +83,8 @@ Procédure d’activation Production (à effectuer séparément, **pas pendant l
    adaptés. Le minimum de payout dépend du compte/circuit : Stripe fait autorité.
    Un rejet du montant ou du libellé est conservé comme incident, sans augmentation
    automatique du montant et sans nouvelle tentative financière automatique.
-7. Activer explicitement les flags requis. Cela n’envoie rien ; l’utilisateur doit
+7. Activer explicitement les flags dédiés requis, **sans activer ENABLE_PAYOUTS**.
+   Cela n’envoie rien ; l’utilisateur doit
    encore se reconnecter (JWT signé de moins de 5 minutes), ouvrir la confirmation,
    vérifier montant, banque masquée et libellé puis cliquer « Confirmer le virement ».
 8. Attendre la confirmation Stripe et vérifier la concordance avec le relevé bancaire.
@@ -87,7 +96,7 @@ Migration additive : `046_payout_verification.sql`, aucune migration historique 
 
 - `payout_verification_permissions` : bénéficiaire, banque, compte connecté/externe,
   approbateur, environnement, références de financement et comptabilité.
-- `payout_verification_tests` : une demande par bénéficiaire administrateur ou Superhôte/environnement, montant et
+- `payout_verification_tests` : une demande par bénéficiaire Superhôte (admin)/environnement, montant et
   devise contraints, clés d’idempotence, références, statuts, frais et verrou de succès.
 - `payout_verification_audit` : piste d’audit des décisions et transitions, sans IBAN.
 - `payout_verification_events` : déduplication persistante des événements Stripe.
@@ -150,7 +159,7 @@ Une simulation est explicitement marquée comme telle dans l’interface et les 
 
 ## Routes
 
-Toutes les routes suivantes exigent un administrateur ou Superhôte actif et vérifié ; les mutations
+Toutes les routes suivantes exigent un profil Superhôte (rôle admin) actif et vérifié ; les mutations
 sont limitées à 8 requêtes/15 minutes par utilisateur. Les montants libres, bénéficiaires
 et champs inattendus sont refusés sur les demandes de virement.
 
@@ -167,17 +176,18 @@ et champs inattendus sont refusés sur les demandes de virement.
 ### Séparation des droits administratifs et personnels
 
 La politique commune est définie dans `server/payout-verification-access.js`,
-en réutilisant `isPrivilegedUser` et les rôles existants de `config.js` : `admin`
-et `superhost`. Les rôles `host` et `user`, les comptes désactivés et les comptes
-sans e-mail vérifié sont refusés. Aucun rôle n’est déduit d’une adresse e-mail,
-des données envoyées par le frontend ou d’une simple déclaration du compte.
+en utilisant `isSuperhostUser` et `superhostRole='admin'` de `config.js`.
+**Superhôte est une appellation fonctionnelle, pas un nouveau rôle technique.**
+Les rôles `host` et `user`, l’ancienne valeur `superhost`, les comptes désactivés
+et les comptes sans e-mail vérifié sont refusés par ce module. Aucun rôle n’est
+déduit d’une adresse e-mail, des données envoyées par le frontend ou du JWT.
 
 | Droit | Condition supplémentaire |
 | --- | --- |
 | A. Consulter sa configuration, vérifier sa banque, rapprocher sa demande | Identité connectée : aucune sélection d’un autre bénéficiaire dans ces routes |
 | B. Exécuter son virement de vérification | Permission bancaire explicite, banque personnelle, approbateur actuellement habilité, mode/environnement, flags, session récente, plafond et contrôles Stripe |
 | C. Superviser les demandes d’autres bénéficiaires | UUID dans `PAYOUT_TEST_APPROVER_IDS`, en plus du rôle privilégié actif et vérifié |
-| D. Autoriser les bénéficiaires et rattachements Stripe | Même habilitation explicite ; cible admin/superhost active et vérifiée, banque appartenant à la cible |
+| D. Autoriser les bénéficiaires et rattachements Stripe | Même habilitation explicite ; cible de rôle admin active et vérifiée, banque appartenant à la cible |
 | E. Autoriser exceptionnellement une nouvelle tentative | Même habilitation explicite ; uniquement les pré-échecs sans mouvement déjà autorisés par le service |
 
 Le rôle `admin` seul ne donne donc **ni autorisation de virement ni droit de
@@ -187,7 +197,7 @@ tableau de supervision que si l’API annonce `canSupervise=true`, et masque les
 actions de configuration/reprise selon `canApprove` et `canAuthorizeRetry`.
 
 Les champs historiques `superhost_id` restent inchangés : ils désignent ici le
-bénéficiaire, qui peut conserver le rôle `admin`. Aucun changement de rôle ni
+bénéficiaire, de rôle `admin`. Leur nom n’est pas un contrôle de rôle. Aucun changement de rôle ni
 aucune migration des données existantes n’est nécessaire. Les permissions enregistrées
 par un approbateur `admin` actif, vérifié et désigné sont reconnues, sans permettre
 à un administrateur non désigné de s’accorder lui-même cette autorisation.
@@ -223,8 +233,9 @@ des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 ## Validation de développement
 
 - Node.js 24.24.0 et PostgreSQL 17.12 dans les conteneurs isolés.
-- Suite complète après correction des autorisations : 60 tests, zéro échec et zéro test ignoré.
-- Cas ajoutés : accès admin/superhost, refus des autres profils et des comptes inactifs/non vérifiés,
+- Suite Node.js après correction du rôle de référence : 64 tests, zéro échec et zéro test ignoré.
+- Outil de conservation VPS : 10 tests Python standard, sans accès VPS ni appel financier.
+- Cas ajoutés : accès du profil Superhôte via admin uniquement, refus de l’ancienne valeur superhost et des autres profils ou comptes inactifs/non vérifiés,
   permissions bancaires séparées, supervision réservée, approbateur admin, isolation et conservation du rôle admin.
 - Compilation TypeScript/Vite, audit npm de production, contrôle du diff,
   validation Compose et construction de l’image Docker Node.js 24.
@@ -236,3 +247,193 @@ des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 La compatibilité du compte Stripe réel (montant minimum, droits sur les versements
 manuels, frais et libellé) devra être validée avant activation ; elle n’est pas
 prétendue acquise par les mocks ou par la simulation locale.
+
+## Audit du profil Superhôte dans les autres modules
+
+La référence métier est désormais explicite : `admin` = Superhôte. Aucun rôle en
+base, contrainte SQL ou migration historique n’est modifié par ce correctif.
+
+| Zone auditée | Constat et traitement |
+| --- | --- |
+| `payout-verification` | Corrigé : bénéficiaires, approbateurs, gardes API et destinataires SQL des alertes exigent admin actif/vérifié. Les droits financiers restent distincts et explicites. |
+| `src/App.tsx` | Corrigé : le menu fonctionnel Superhôte se fonde uniquement sur admin. Suppression des droits UI déduits de l’ancien rôle superhost et d’une adresse e-mail particulière. |
+| Paiements du compte / informations du compte | Corrigé : les panneaux de versements personnels reconnaissent host ou admin ; un Superhôte admin n’est plus présenté comme non-hôte. Aucun accès bancaire inter-comptes ajouté. |
+| `config.js`, calendriers, messagerie et middleware privilégié général | Héritage identifié : `privilegedRoles`/`isPrivilegedUser` acceptent encore admin et l’ancienne valeur superhost. Ils restent une compatibilité historique hors du module financier corrigé. Leur restriction globale nécessite un changement dédié et les tests de tous ces modules ; aucune conversion automatique de compte. |
+| Choix / affectation d’hôte dans `server/index.js` | Incohérence identifiée : les listes explicites de rôles incluent superhost mais pas admin, alors que le contrôle administratif général accepte admin. À aligner dans un changement dédié au rattachement des annonces. |
+| Suppression de comptes dans `server/index.js` | Incohérence identifiée : une protection spécifique nomme superhost, et ne constitue pas une protection uniforme de tous les comptes admin. Ne pas utiliser cette route pour nettoyer les rôles. |
+| Liste des hôtes de tarification | Incohérence identifiée : liste explicite user/superhost/admin sans host. Ne change pas l’autorisation des virements. |
+| Anciennes migrations et type `AccountProfile` | La valeur historique superhost reste représentable pour lire les données existantes ; elle ne confère pas d’accès au module des virements. Les anciennes migrations ne doivent pas être réécrites. |
+
+Les tests du module de virements créent désormais leurs bénéficiaires et responsables
+avec le rôle admin, sans créer de compte de rôle superhost. Les valeurs héritées
+sont seulement testées comme entrées refusées de la politique pure. Les données
+bancaires, autorisations, historiques et verrous existants restent attachés aux mêmes UUID.
+
+## Audit de ENABLE_PAYOUTS et intégration des releases
+
+- `server/config.js` conserve son parsing, sa valeur false par défaut et ses
+  contrôles de cohérence. Aucune modification de cette protection existante.
+- `server/payouts.js` utilise ce flag pour ses capacités et pour refuser les
+  écritures de versements ordinaires. Ce verrou reste inchangé.
+- `server/payout-verification-config.js` ne lit plus ce flag : seule la politique
+  spécifique du test est évaluée. Les tests prouvent le parcours de vérification
+  avec ENABLE_PAYOUTS=false et le refus simultané d’une écriture ordinaire.
+- Compose et le modèle d’environnement exposaient déjà les cinq variables dédiées ;
+  leurs valeurs par défaut restent false/0/vide. Le modèle de politique VPS est
+  [payout-verification.env.example](../deploy/payout-verification.env.example).
+- Le workflow Staging force les autorisations désactivées et teste aussi l’outil
+  de conservation de configuration. Les scénarios financiers restent mockés.
+
+Le script réel `/usr/local/sbin/staycraft-production-release` n’est pas versionné
+dans ce dépôt et n’a pas été lu ou modifié sur le VPS pendant ce développement.
+Il est donc **interdit de le remplacer par une version supposée**. L’outil
+[payout-verification-policy.py](../deploy/payout-verification-policy.py) fournit une
+intégration conservatrice : dry-run, sauvegarde puis remplacement des appels
+littéraux `docker compose` par un wrapper. Les formats inconnus ou déjà modifiés
+sont refusés et nécessitent une revue du script réel.
+
+La configuration persistante réside hors du dossier réécrit par les releases,
+dans `/etc/staycraft/production-payout-verification.env`. Chaque appel Compose du
+script intégré :
+
+1. Valide cette politique (pas d’eval shell, aucun secret attendu).
+2. Réinjecte uniquement ses six variables dans le .env, en gardant les autres
+   lignes inchangées et sans les afficher.
+3. Génère `compose.payout-verification.yml`, appliqué **après** les fichiers Compose
+   originaux et imposant ENABLE_PAYOUTS=false.
+4. Exécute uniquement la commande Compose demandée. Aucun appel de création de
+   virement, de transfert ou de paiement n’est effectué par l’outil.
+
+Cette mise à jour effective de Compose utilise un override : le `compose.yml`
+généré par le script VPS n’est pas réécrit à l’aveugle et peut continuer à imposer
+ENABLE_PAYOUTS=false. Un fichier de politique absent ou incohérent bloque la
+release plutôt que de perdre silencieusement les autorisations enregistrées.
+
+### Commandes manuelles sur le VPS — installation désactivée
+
+Ces commandes sont à exécuter par l’exploitant dans un shell Bash du VPS. Elles
+ne sont pas exécutées automatiquement par le développement ou GitHub Actions.
+Renseigner les **vrais répertoires existants** : aucun chemin de projet non connu
+n’est présumé. Python 3 et Docker Compose doivent être installés.
+
+```bash
+set -euo pipefail
+read -r -p 'Répertoire Production contenant compose.yml et .env : ' PROD_DIR
+read -r -p 'Répertoire contenant le checkout ou artefact du correctif : ' SOURCE_DIR
+PROD_DIR="$(realpath -e -- "$PROD_DIR")"
+SOURCE_DIR="$(realpath -e -- "$SOURCE_DIR")"
+test -f "$PROD_DIR/compose.yml"
+test -f "$PROD_DIR/.env"
+test -f "$SOURCE_DIR/deploy/payout-verification-policy.py"
+test -f /usr/local/sbin/staycraft-production-release
+command -v python3
+docker compose version
+
+BACKUP_DIR="/root/staycraft-payout-policy-$(date -u +%Y%m%dT%H%M%SZ)"
+sudo install -d -m 0700 "$BACKUP_DIR"
+sudo cp -p -- "$PROD_DIR/compose.yml" "$BACKUP_DIR/compose.yml"
+sudo cp -p -- "$PROD_DIR/.env" "$BACKUP_DIR/dotenv"
+sudo cp -p -- /usr/local/sbin/staycraft-production-release "$BACKUP_DIR/staycraft-production-release"
+
+sudo install -d -m 0755 /usr/local/lib/staycraft
+sudo install -d -m 0700 /etc/staycraft
+sudo install -m 0755 -- "$SOURCE_DIR/deploy/payout-verification-policy.py" /usr/local/lib/staycraft/payout-verification-policy.py
+HELPER=/usr/local/lib/staycraft/payout-verification-policy.py
+POLICY=/etc/staycraft/production-payout-verification.env
+if ! sudo test -e "$POLICY"; then
+  sudo python3 "$HELPER" init --policy "$POLICY"
+fi
+sudo chmod 0600 "$POLICY"
+
+# Met à jour .env et le Compose effectif par override ; ne lance aucun service.
+sudo python3 "$HELPER" apply --directory "$PROD_DIR" --policy "$POLICY"
+sudo python3 "$HELPER" check --directory "$PROD_DIR" --policy "$POLICY"
+
+# Analyse seule : aucune modification du script à cette étape.
+sudo python3 "$HELPER" install-hook \
+  --release-script /usr/local/sbin/staycraft-production-release \
+  --directory "$PROD_DIR" --policy "$POLICY"
+
+# Après revue du dry-run : sauvegarde automatique du script puis intégration.
+sudo python3 "$HELPER" install-hook \
+  --release-script /usr/local/sbin/staycraft-production-release \
+  --directory "$PROD_DIR" --policy "$POLICY" --apply
+sudo bash -n /usr/local/sbin/staycraft-production-release
+sudo python3 "$HELPER" compose --directory "$PROD_DIR" --policy "$POLICY" -- config --quiet
+```
+
+L’installateur refuse notamment les commandes Compose construites dynamiquement,
+les invocations en ligne non reconnues et les hooks déjà installés. En cas de
+refus, **ne pas forcer une substitution globale** : revoir la copie sauvegardée
+du script et intégrer le wrapper à ses points d’appel réels. La fonction ajoutée
+est visible dans la sauvegarde/diff local du VPS ; aucune release n’est exécutée
+par `install-hook`. Un contrôle `bash -n` reste requis avant la prochaine release.
+
+### Autorisation dédiée — action manuelle distincte
+
+Déployer d’abord l’image contenant la nouvelle politique indépendante, par la
+procédure de release réelle avec son digest approuvé. Le simple ajout des variables
+ne corrige pas une ancienne image qui exige encore ENABLE_PAYOUTS=true. Ne pas
+inventer les arguments du script de release absent du dépôt.
+
+Après cette release, le contrôle suivant teste uniquement une fonction de politique
+avec des valeurs fictives : il ne modifie aucun flag réel et n’appelle pas Stripe.
+Le résultat doit être `true` ; sinon, arrêter la procédure et vérifier l’image.
+
+```bash
+sudo python3 "$HELPER" compose --directory "$PROD_DIR" --policy "$POLICY" -- exec -T app node --input-type=module -e '
+  import { verificationExecutionAllowed } from "./server/payout-verification-config.js";
+  const probe = { environment: "production", stripeMode: "live", enabled: true,
+    paymentsEnabled: true, ownFundsApproved: true, budgetCents: 50, maxFeeCents: 0,
+    approvers: ["00000000-0000-4000-8000-000000000001"], payoutsEnabled: false };
+  console.log(verificationExecutionAllowed(probe));
+'
+```
+
+Ne réaliser cette étape qu’après validation des fonds propres, des bénéficiaires,
+du circuit Stripe et des frais réels. Ne pas modifier le .env seul : les releases
+restaurent la politique persistante, qui est la source de vérité pour ces variables.
+
+```bash
+sudoedit /etc/staycraft/production-payout-verification.env
+```
+
+Renseigner explicitement :
+
+```dotenv
+ENABLE_PAYOUTS=false
+ENABLE_PAYOUT_TEST=true
+PAYOUT_TEST_OWN_FUNDS_APPROVED=true
+PAYOUT_TEST_BUDGET_CENTS=<PLAFOND_TOTAL_APPROUVE_EN_CENTIMES>
+PAYOUT_TEST_MAX_FEE_CENTS=<RESERVE_DE_FRAIS_APPROUVEE_EN_CENTIMES>
+PAYOUT_TEST_APPROVER_IDS=<UUID_EXISTANTS_DES_RESPONSABLES_SEPARES_PAR_VIRGULE>
+```
+
+Les valeurs entre chevrons sont à remplacer par des valeurs réellement approuvées,
+pas à copier littéralement. Le budget doit couvrir au moins 50 + la réserve de
+frais, et le module déduit conservativement les demandes déjà enregistrées. Une
+réserve de zéro n’est appropriée que si l’absence de frais a été confirmée pour
+ce circuit. Ces valeurs ne créent aucune permission bancaire à elles seules.
+
+```bash
+sudo python3 "$HELPER" apply --directory "$PROD_DIR" --policy "$POLICY"
+sudo python3 "$HELPER" compose --directory "$PROD_DIR" --policy "$POLICY" -- config --quiet
+# Recharge seulement l’application avec l’image/configuration déjà validées.
+sudo python3 "$HELPER" compose --directory "$PROD_DIR" --policy "$POLICY" -- up -d --no-deps app
+# N’affiche que les drapeaux et montants de politique, aucun secret ni IBAN.
+sudo python3 "$HELPER" compose --directory "$PROD_DIR" --policy "$POLICY" -- exec -T app node -e '
+  for (const key of ["APP_ENV","STRIPE_MODE","ENABLE_STRIPE_PAYMENTS","ENABLE_PAYOUTS","ENABLE_PAYOUT_TEST","PAYOUT_TEST_OWN_FUNDS_APPROVED","PAYOUT_TEST_BUDGET_CENTS","PAYOUT_TEST_MAX_FEE_CENTS"])
+    console.log(key + "=" + (process.env[key] || "absent"));
+'
+sudo python3 "$HELPER" check --directory "$PROD_DIR" --policy "$POLICY"
+```
+
+Pour désactiver le test, remettre ENABLE_PAYOUT_TEST=false et
+PAYOUT_TEST_OWN_FUNDS_APPROVED=false dans le fichier persistant, puis refaire apply
+et up. Ne jamais effacer les demandes, leur verrou ou les écritures financières.
+Un résultat incertain doit continuer à être rapproché sans nouvel envoi.
+
+La commande de release habituelle, avec ses paramètres et digest approuvés, reste
+inchangée après intégration du hook. Ne pas inventer une invocation de release :
+son interface réelle et sa validation d’image restent celles du script installé.
+Après une release, exécuter `check` et vérifier les drapeaux filtrés ci-dessus.
