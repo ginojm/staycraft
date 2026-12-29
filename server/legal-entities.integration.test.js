@@ -41,6 +41,17 @@ test('legal entity current API: initial setup, authorization, revisions and invo
     assert.equal((await deleteUser(emptyUser)).status,200)
     assert.equal((await deleteUser(emptyUser)).status,404)
     const today = new Date().toISOString().slice(0, 10)
+    const hostsApi=`http://127.0.0.1:${api.address().port}/api/admin/hosts`
+    const hostsResponse=await fetch(hostsApi,{headers:{authorization:`Bearer ${token(adminId)}`}})
+    assert.equal(hostsResponse.status,200)
+    const hostOptions=(await hostsResponse.json()).hosts
+    for(const id of [adminId,userId,hostId]) assert.ok(hostOptions.some(item=>item.id===id))
+    assert.ok(!hostOptions.some(item=>item.id===inactiveId))
+    const unverifiedId=randomUUID()
+    await pool.query("INSERT INTO users (id,full_name,email,role,is_active) VALUES ($1,'Unverified isolated',$2,'user',true)",[unverifiedId,`${unverifiedId}@example.invalid`])
+    const filteredHosts=await (await fetch(hostsApi,{headers:{authorization:`Bearer ${token(adminId)}`}})).json()
+    assert.ok(!filteredHosts.hosts.some(item=>item.id===unverifiedId))
+    assert.equal((await fetch(hostsApi,{headers:{authorization:`Bearer ${token(hostId)}`}})).status,403)
     const data = { legalName: 'GINOT-IMMO SAS', tradingName: 'FoyalStays', legalForm: 'SAS', registrationNumber: 'TEST ISOLATED', vatNumber: '', addressLine: 'Adresse de test isolé', postalCode: '00000', city: 'Test', country: 'France', vatRegime: 'normal', vatDefaultRateBps: 850, invoicePrefix: 'TEST', validFrom: today, shareCapital: '1000.00', siren: '123456789', siret: '12345678900001', rcs: 'RCS TEST', billingEmail: 'billing@example.invalid', billingPhone: '0000000000', logoUrl: 'https://example.invalid/logo.png', legalNotices: 'Mentions de test uniquement' }
     const missing = await request('/current', 'PATCH', data); assert.equal(missing.status, 409); assert.equal((await missing.json()).code, 'LEGAL_ENTITY_NOT_CONFIGURED')
     const created = await request('', 'POST', data); assert.equal(created.status, 201); const first = (await created.json()).entity
