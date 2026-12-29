@@ -100,6 +100,21 @@ export function registerBillingRoutes(app, auth, admin, route) {
     res.status(204).end()
   }))
 
+  app.delete('/api/admin/billing/invoices/:invoiceId', auth, admin, route(async (req, res) => {
+    if (!z.string().uuid().safeParse(req.params.invoiceId).success) return res.status(400).json({ error: 'Identifiant invalide.' })
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const invoice = (await client.query('SELECT id,status,issued_at FROM billing_invoices WHERE id=$1 FOR UPDATE', [req.params.invoiceId])).rows[0]
+      if (!invoice) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Facture introuvable.' }) }
+      if (invoice.status !== 'draft' || invoice.issued_at) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Une facture émise ne peut pas être supprimée. Établissez un avoir si nécessaire.' }) }
+      if ((await client.query('SELECT 1 FROM billing_invoices WHERE original_invoice_id=$1 LIMIT 1', [invoice.id])).rowCount) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Ce brouillon est référencé par une autre facture.' }) }
+      await client.query('DELETE FROM billing_invoices WHERE id=$1', [invoice.id])
+      await client.query('COMMIT')
+      res.json({ deleted: invoice.id })
+    } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+  }))
+
   app.get('/api/admin/billing/invoices/:invoiceId', auth, admin, route(async (req, res) => {
     const invoice = (await pool.query('SELECT * FROM billing_invoices WHERE id=$1', [req.params.invoiceId])).rows[0]
     if (!invoice) return res.status(404).json({ error: 'Facture introuvable.' })
@@ -139,6 +154,20 @@ export function registerBillingRoutes(app, auth, admin, route) {
     if (Number(snapshot.tourist_tax_cents) > 0) lines.push({ category: 'tourist_tax', description: 'Taxe de séjour', quantity: 1, unitAmountExclVatCents: Number(snapshot.tourist_tax_cents), subtotalExclVatCents: Number(snapshot.tourist_tax_cents), vatRateBps: 0, vatCents: 0, totalCents: Number(snapshot.tourist_tax_cents), metadata: { taxRuleId: snapshot.tax_rule_id } })
     const client = await pool.connect()
     try { await client.query('BEGIN'); const sequence = await client.query('UPDATE billing_invoice_sequences SET next_value=next_value+1, updated_at=now() WHERE id=true RETURNING next_value-1 AS value'); const number = invoiceNumber(entity.invoice_prefix, sequence.rows[0].value); const subtotal = lines.reduce((sum, line) => sum + line.subtotalExclVatCents, 0); const vat = lines.reduce((sum, line) => sum + line.vatCents, 0); const touristTax = lines.filter((line) => line.category === 'tourist_tax').reduce((sum, line) => sum + line.totalCents, 0); const total = lines.reduce((sum, line) => sum + line.totalCents, 0); const issuedAt = data.status === 'issued' ? new Date() : null; const customer = { name: reservation.guest_name, email: reservation.guest_email, address: reservation.guest_address, reservationId: data.reservationId }; const inserted = await client.query(`INSERT INTO billing_invoices (invoice_number, invoice_type, status, reservation_id, original_invoice_id, issuer_snapshot, customer_snapshot, subtotal_excl_vat_cents, vat_cents, tourist_tax_cents, total_cents, issued_at, created_by) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7::jsonb,$8,$9,$10,$11,$12,$13) RETURNING *`, [number, data.invoiceType, data.status, data.reservationId, data.originalInvoiceId ?? null, JSON.stringify(entitySnapshot(entity)), JSON.stringify(customer), subtotal, vat, touristTax, total, issuedAt, req.userId]); for (const line of lines) await client.query(`INSERT INTO billing_invoice_lines (invoice_id, category, description, quantity, unit_amount_excl_vat_cents, subtotal_excl_vat_cents, vat_rate_bps, vat_cents, total_cents, metadata) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10::jsonb)`, [inserted.rows[0].id, line.category, line.description, line.quantity, line.unitAmountExclVatCents, line.subtotalExclVatCents, line.vatRateBps, line.vatCents, line.totalCents, JSON.stringify(line.metadata)]); await client.query('COMMIT'); res.status(201).json({ invoice: inserted.rows[0] }) } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
+  }))
+
+  app.delete('/api/admin/billing/statements/:statementId', auth, admin, route(async (req, res) => {
+    if (!z.string().uuid().safeParse(req.params.statementId).success) return res.status(400).json({ error: 'Identifiant invalide.' })
+    const client = await pool.connect()
+    try {
+      await client.query('BEGIN')
+      const statement = (await client.query('SELECT id,status FROM owner_revenue_statements WHERE id=$1 FOR UPDATE', [req.params.statementId])).rows[0]
+      if (!statement) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Relevé introuvable.' }) }
+      if (statement.status !== 'draft') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Un relevé validé ou payé ne peut pas être supprimé. Seuls les brouillons sont supprimables.' }) }
+      await client.query('DELETE FROM owner_revenue_statements WHERE id=$1', [statement.id])
+      await client.query('COMMIT')
+      res.json({ deleted: statement.id })
+    } catch (error) { await client.query('ROLLBACK'); throw error } finally { client.release() }
   }))
 
   app.post('/api/admin/billing/statements/generate', auth, admin, route(async (req, res) => {

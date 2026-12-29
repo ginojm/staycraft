@@ -230,6 +230,10 @@ main { flex: 1; width: 100%; }
 .lease-documents-card table { table-layout: fixed; }
 .lease-documents-card .pricing-table :is(th, td) { white-space: normal; overflow-wrap: anywhere; word-break: normal; vertical-align: top; }
 .billing-settings-panel > .pricing-card { min-width: 0; max-width: 100%; }
+.billing-settings-panel .billing-delete-icon { width: 38px; min-height: 38px; padding: 0; }
+.billing-document-delete-actions { display: grid; gap: 8px; margin-top: 12px; min-width: 0; }
+.billing-document-delete-actions .button-danger { flex-wrap: wrap; gap: 6px; padding: 9px; }
+.billing-document-delete-actions small { width: 100%; overflow-wrap: anywhere; }
 .lease-validation-icons { display: flex; flex-wrap: wrap; gap: 6px; }
 .lease-validation-edit { padding: 5px; border: 1px solid #ddd; border-radius: 8px; background: #fff; }
 .lease-validation-edit:hover { border-color: #222; background: #f7f7f7; }
