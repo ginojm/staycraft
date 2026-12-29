@@ -26,6 +26,8 @@ import { registerPricingAdminRoutes } from './pricing-admin-routes.js'
 import { registerBillingRoutes } from './billing.js'
 import { completeStripeSetup, registerAccountPaymentRoutes } from './account-payments.js'
 import { registerAccountTaxRoutes } from './account-taxes.js'
+import { registerPayoutVerification } from './payout-verification.js'
+import { sendPayoutVerificationNotice } from './mail.js'
 import { createInvoiceAccessUrl, ensureFinalInvoiceForReservation, registerInvoiceAccessRoute } from './invoice-service.js'
 
 const app = express()
@@ -46,6 +48,12 @@ const googleOAuthClient = process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLI
   : null
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
 let stripe = null
+let payoutVerificationService = null
+let payoutVerificationNotice = sendPayoutVerificationNotice
+export function setPayoutVerificationNotifierForTests(sender) {
+  if(process.env.NODE_ENV!=='test')throw new Error('Test-only payout notification injection refused')
+  payoutVerificationNotice=sender
+}
 let bookingConfirmation = sendBookingConfirmation
 
 if (stripeMode !== 'disabled') stripe = new Stripe(process.env.STRIPE_SECRET_KEY)
@@ -385,6 +393,11 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
     })
   }
 
+  if(event.type.startsWith('payout.')) {
+    await payoutVerificationService.webhook(event)
+    return res.json({received:true})
+  }
+
   if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') && event.data.object.mode === 'setup') {
     await completeStripeSetup(event.data.object, { stripe, pool })
   } else if (event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') {
@@ -486,6 +499,7 @@ async function requireAuth(req, res, next) {
     const { rows } = await pool.query('SELECT is_active FROM users WHERE id = $1', [payload.sub])
     if (!rows[0] || !rows[0].is_active) return res.status(403).json({ error: 'Ce compte est désactivé.' })
     req.userId = payload.sub
+    req.authIssuedAt = payload.iat
     return next()
   } catch {
     return res.status(401).json({ error: 'Votre session a expiré. Reconnectez-vous.' })
@@ -1804,6 +1818,10 @@ registerPricingAdminRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerBillingRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerAccountPaymentRoutes(app, requireAuth, asyncRoute, () => stripe)
 registerAccountTaxRoutes(app, requireAuth, asyncRoute)
+payoutVerificationService = registerPayoutVerification(app, requireAuth, requireSuperhost, asyncRoute, {getStripe:()=>stripe,notify:async(userId,simulated)=>{
+  const user=(await pool.query('SELECT email FROM users WHERE id=$1',[userId])).rows[0]
+  return user ? payoutVerificationNotice({to:user.email,simulated}) : false
+}})
 registerInvoiceAccessRoute(app, asyncRoute)
 registerCalendarRoutes(app, requireAuth, asyncRoute)
 const calendarWorkerTimer = startCalendarWorker()

@@ -1,0 +1,4 @@
+.payout-verification-details { display: grid; grid-template-columns: repeat(auto-fit,minmax(min(100%,220px),1fr)); gap: 18px; }
+.payout-verification-details div { min-width: 0; }
+.payout-verification-details dt { color: #717171; font-size: 12px; margin-bottom: 5px; }
+.payout-verification-details dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }

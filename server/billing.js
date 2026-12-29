@@ -14,24 +14,47 @@ async function currentEntity(onDate = new Date().toISOString().slice(0, 10)) {
 }
 
 function invoiceNumber(prefix, sequence) { return `${prefix}-${new Date().getUTCFullYear()}-${String(sequence).padStart(6, '0')}` }
+const leaseOverviewSql=`SELECT l.*, EXTRACT(YEAR FROM l.starts_on)::int AS accounting_year, li.title AS listing_title, u.full_name AS owner_name,
+  COALESCE((SELECT json_agg(json_build_object('id', a.id, 'name', a.name, 'mime', a.mime, 'size', a.size) ORDER BY a.name)
+    FROM commercial_lease_attachments cla JOIN scheduled_attachments a ON a.id=cla.attachment_id WHERE cla.lease_id=l.id), '[]'::json) AS contract_documents
+  FROM commercial_leases l JOIN listings li ON li.id=l.listing_id JOIN users u ON u.id=l.owner_id
+  -- The table exercise is the lease's start year, not every year it remains active.
+  -- Contract overlap remains unchanged in statement generation below.
+  WHERE ($1::int IS NULL OR (l.starts_on>=make_date($1,1,1) AND l.starts_on<make_date($1+1,1,1)))
+  ORDER BY l.updated_at DESC,l.id LIMIT CASE WHEN $1::int IS NULL THEN 500 ELSE NULL END`
 
 export function registerBillingRoutes(app, auth, admin, route) {
   registerLegalEntityRoutes(app, auth, admin, route)
-  app.get('/api/admin/billing/overview', auth, admin, route(async (_req, res) => {
+  app.get('/api/admin/billing/overview', auth, admin, route(async (req, res) => {
+    const exercises=(await pool.query(`SELECT EXTRACT(YEAR FROM (CURRENT_TIMESTAMP AT TIME ZONE 'America/Martinique'))::int AS current,
+      EXTRACT(YEAR FROM COALESCE((SELECT min(day) FROM (
+        SELECT min(starts_on) AS day FROM commercial_leases UNION ALL SELECT min(period_start) FROM owner_revenue_statements
+        UNION ALL SELECT min((COALESCE(issued_at,created_at) AT TIME ZONE 'America/Martinique')::date) FROM billing_invoices
+      ) recorded), (CURRENT_TIMESTAMP AT TIME ZONE 'America/Martinique')::date))::int AS minimum`)).rows[0]
+    exercises.maximum=exercises.current+1
+    exercises.minimum=Math.min(exercises.minimum,exercises.maximum)
+    const yearInput=z.union([z.literal('current'),z.coerce.number().int().min(1).max(exercises.maximum)]).optional()
+    const input=z.object({leaseYear:yearInput,statementYear:yearInput,invoiceYear:yearInput,documentYear:yearInput,deletionYear:yearInput}).parse(req.query)
+    const selected=value=>value==='current'?Math.max(exercises.minimum,exercises.current):value==null?null:Math.max(exercises.minimum,value)
+    const filters={leaseYear:selected(input.leaseYear),statementYear:selected(input.statementYear),invoiceYear:selected(input.invoiceYear),documentYear:selected(input.documentYear),deletionYear:selected(input.deletionYear)}
     await syncLeaseValidations()
     const [entity, versions, leases, invoices, statements, reservations] = await Promise.all([
       currentEntity(),
       pool.query('SELECT * FROM billing_legal_entity_versions ORDER BY valid_from DESC, version_no DESC LIMIT 50'),
-      pool.query(`SELECT l.*, li.title AS listing_title, u.full_name AS owner_name,
-        COALESCE((SELECT json_agg(json_build_object('id', a.id, 'name', a.name, 'mime', a.mime, 'size', a.size) ORDER BY a.name)
-          FROM commercial_lease_attachments cla JOIN scheduled_attachments a ON a.id=cla.attachment_id
-          WHERE cla.lease_id=l.id), '[]'::json) AS contract_documents
-        FROM commercial_leases l JOIN listings li ON li.id=l.listing_id JOIN users u ON u.id=l.owner_id ORDER BY l.updated_at DESC LIMIT 500`),
-      pool.query(`SELECT id, invoice_number, invoice_type, status, reservation_id, total_cents, issued_at, created_at FROM billing_invoices ORDER BY created_at DESC LIMIT 100`),
-      pool.query(`SELECT s.*, u.full_name AS owner_name FROM owner_revenue_statements s JOIN users u ON u.id=s.owner_id ORDER BY period_start DESC, created_at DESC LIMIT 100`),
+      pool.query(leaseOverviewSql,[filters.leaseYear]),
+      pool.query(`SELECT id, invoice_number, invoice_type, status, reservation_id, total_cents, issued_at, created_at FROM billing_invoices
+        WHERE ($1::int IS NULL OR EXTRACT(YEAR FROM (COALESCE(issued_at,created_at) AT TIME ZONE 'America/Martinique'))=$1)
+        ORDER BY created_at DESC,id LIMIT CASE WHEN $1::int IS NULL THEN 100 ELSE NULL END`,[filters.invoiceYear]),
+      pool.query(`SELECT s.*, u.full_name AS owner_name FROM owner_revenue_statements s JOIN users u ON u.id=s.owner_id
+        WHERE ($1::int IS NULL OR (s.period_start<=make_date($1,12,31) AND s.period_end>=make_date($1,1,1)))
+        ORDER BY period_start DESC,created_at DESC,s.id LIMIT CASE WHEN $1::int IS NULL THEN 100 ELSE NULL END`,[filters.statementYear]),
       pool.query(`SELECT r.id, r.check_in, r.check_out, r.status, guest.full_name AS guest_name, l.title FROM reservations r JOIN users guest ON guest.id=r.guest_id JOIN listings l ON l.id=r.listing_id ORDER BY r.created_at DESC LIMIT 200`),
     ])
-    res.json({ entity: entitySnapshot(entity), versions: versions.rows, leases: leases.rows, invoices: invoices.rows, statements: statements.rows, reservations: reservations.rows, capabilities: { automaticOwnerPayouts: false, manualOwnerPayouts: false, reason: 'Les reversements restent désactivés tant que chaque bail n’est pas validé juridiquement, comptablement et bancairement.' } })
+    const supportingLeases=filters.leaseYear===null?leases.rows:(await pool.query(leaseOverviewSql,[null])).rows
+    const leaseCache=new Map([[null,Promise.resolve(supportingLeases)],[filters.leaseYear,Promise.resolve(leases.rows)]])
+    const forYear=year=>{if(!leaseCache.has(year))leaseCache.set(year,pool.query(leaseOverviewSql,[year]).then(result=>result.rows));return leaseCache.get(year)}
+    const [documentLeases,deletionLeases]=await Promise.all([forYear(filters.documentYear),forYear(filters.deletionYear)])
+    res.json({ exercises,filters,supportingLeases,documentLeases,deletionLeases,entity: entitySnapshot(entity), versions: versions.rows, leases: leases.rows, invoices: invoices.rows, statements: statements.rows, reservations: reservations.rows, capabilities: { automaticOwnerPayouts: false, manualOwnerPayouts: false, reason: 'Les reversements restent désactivés tant que chaque bail n’est pas validé juridiquement, comptablement et bancairement.' } })
   }))
 
   app.post('/api/admin/billing/leases', auth, admin, route(async (req, res) => {

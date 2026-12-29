@@ -1,0 +1,197 @@
+import { randomUUID } from 'node:crypto'
+import { z } from 'zod'
+import rateLimit from 'express-rate-limit'
+import { pool } from './db.js'
+import { payoutVerificationConfig, verificationExecutionAllowed } from './payout-verification-config.js'
+import { stripeVerificationProvider } from './payout-verification-provider.js'
+
+const uuid=z.string().uuid()
+const problem=(code,message,status=409)=>Object.assign(new Error(message),{code,status})
+const audit=(db,id,actor,action,details={})=>db.query('INSERT INTO payout_verification_audit (test_id,actor_id,action,details) VALUES ($1,$2,$3,$4)',[id,actor,action,JSON.stringify(details)])
+export const safeTest=row=>row?Object.fromEntries(['id','superhost_id','bank_account_id','bank_last4','provider','amount_cents','currency','statement_descriptor','status','environment','provider_payout_id','provider_status','requested_at','completed_at','succeeded_at','success_locked_at','failure_code','failure_message','fee_cents','reconciliation_status'].map(key=>[key,row[key]])):null
+
+export function createPayoutVerificationService({db=pool,config=payoutVerificationConfig(),getProvider,notify=async()=>false}={}) {
+  const provider=()=>getProvider()
+  async function snapshot(userId) {
+    const bank=(await db.query("SELECT id,holder_name,iban_last4,bic_last4,bank_country,updated_at FROM account_payout_methods WHERE user_id=$1 AND status='active' ORDER BY is_default DESC,created_at DESC LIMIT 1",[userId])).rows[0]||null
+    const permission=(await db.query('SELECT * FROM payout_verification_permissions WHERE superhost_id=$1 AND environment=$2',[userId,config.environment])).rows[0]||null
+    const test=(await db.query('SELECT * FROM payout_verification_tests WHERE superhost_id=$1 AND environment=$2',[userId,config.environment])).rows[0]||null
+    return {bank,permission,test}
+  }
+  async function start(userId,{simulation=false,outcome='success',authIssuedAt,retry=false,approvedBy=null}={}) {
+    if(simulation&&config.environment==='production')throw problem('SIMULATION_FORBIDDEN','La simulation est interdite sur la base de production.',403)
+    if(!simulation&&!verificationExecutionAllowed(config))throw problem('EXECUTION_DISABLED','Le virement de vérification est désactivé : contrôlez les autorisations globales, le mode Stripe, les fonds propres et le plafond.',503)
+    if(!simulation&&(!Number.isFinite(authIssuedAt)||Date.now()/1000-authIssuedAt>300||authIssuedAt>Date.now()/1000+30))throw problem('RECENT_AUTH_REQUIRED','Reconnectez-vous avant cette opération financière (session de moins de 5 minutes requise).',401)
+    const client=await db.connect();let test,permission,bank
+    try {
+      await client.query('BEGIN')
+      await client.query("SELECT pg_advisory_xact_lock(hashtext('payout-verification-budget'))")
+      const owner=(await client.query('SELECT role,is_active,email_verified_at FROM users WHERE id=$1 FOR KEY SHARE',[userId])).rows[0]
+      if(!owner?.is_active||!owner.email_verified_at||owner.role!=='superhost')throw problem('FORBIDDEN','Compte superhôte actif et vérifié requis.',403)
+      const previous=(await client.query('SELECT * FROM payout_verification_tests WHERE superhost_id=$1 AND environment=$2 FOR UPDATE',[userId,config.environment])).rows[0]
+      if(previous&&(!retry||!config.approvers.includes(approvedBy)||previous.status!=='FAILED'||previous.failure_code!=='PRECHECK_FAILED'||previous.success_locked_at||previous.provider_transfer_id||previous.provider_payout_id))throw problem('ALREADY_REQUESTED','Une demande existe déjà. Aucun nouvel envoi n’est autorisé ; utilisez le rapprochement.')
+      if(retry&&(!previous||simulation))throw problem('RETRY_FORBIDDEN','Nouvelle tentative non autorisée.')
+      bank=(await client.query("SELECT * FROM account_payout_methods WHERE user_id=$1 AND status='active' ORDER BY is_default DESC,created_at DESC LIMIT 1 FOR UPDATE",[userId])).rows[0]
+      if(!bank)throw problem('BANK_MISSING','Ajoutez d’abord un compte bancaire dans Mon compte → Paiements et versements.')
+      permission=(await client.query('SELECT * FROM payout_verification_permissions WHERE superhost_id=$1 AND environment=$2 FOR UPDATE',[userId,config.environment])).rows[0]
+      if(previous&&(previous.bank_account_id!==bank.id||previous.provider_account_id!==permission?.provider_account_id||previous.provider_bank_id!==permission?.provider_bank_id))throw problem('BANK_CHANGED','Le compte bénéficiaire a changé. Contrôle administratif obligatoire ; aucune relance automatique.')
+      if(!simulation) {
+        if(!permission?.enabled||permission.bank_account_id!==bank.id||!config.approvers.includes(permission.approved_by))throw problem('NOT_AUTHORIZED','Ce bénéficiaire et ce compte bancaire doivent être autorisés par la plateforme.',403)
+        const approver=(await client.query("SELECT 1 FROM users WHERE id=$1 AND role='superhost' AND is_active AND email_verified_at IS NOT NULL",[permission.approved_by])).rowCount
+        if(!approver)throw problem('APPROVAL_REVOKED','L’autorisation administrative n’est plus valide.',403)
+        const reserved=(await client.query("SELECT count(*)::int AS count FROM payout_verification_tests WHERE environment=$1 AND provider='stripe'",[config.environment])).rows[0].count
+        if((reserved+(previous?0:1))*(50+config.maxFeeCents)>config.budgetCents)throw problem('BUDGET_EXCEEDED','Plafond global des virements de vérification atteint.')
+      }
+      const id=previous?.id||randomUUID()
+      if(previous) {
+        test=(await client.query(`UPDATE payout_verification_tests SET status='PROCESSING',failure_code=NULL,failure_message=NULL,attempt=attempt+1,idempotency_key=$2,requested_at=now(),updated_at=now() WHERE id=$1 RETURNING *`,[id,`payout-verification:${config.environment}:${id}:attempt-${previous.attempt+1}`])).rows[0]
+        await audit(client,id,approvedBy,'retry_authorized',{previousIdempotencyKey:previous.idempotency_key,reason:'No transfer or payout call was made; previous precheck failed.'})
+      } else test=(await client.query(`INSERT INTO payout_verification_tests (id,superhost_id,bank_account_id,bank_last4,provider,provider_account_id,provider_bank_id,status,environment,idempotency_key,funding_account,accounting_policy_reference)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,'PROCESSING',$8,$9,$10,$11) RETURNING *`,[id,userId,bank.id,bank.iban_last4,simulation?'simulation':'stripe',permission?.provider_account_id||null,permission?.provider_bank_id||null,config.environment,`payout-verification:${config.environment}:${id}`,permission?.funding_account||null,permission?.accounting_policy_reference||null])).rows[0]
+      await audit(client,id,userId,'requested',{simulation})
+      await client.query('COMMIT')
+    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+    if(simulation) {
+      if(outcome==='failure')await db.query("UPDATE payout_verification_tests SET status='FAILED',failure_code='SIMULATED_FAILURE',failure_message='Échec simulé, aucun fonds déplacé.',completed_at=now() WHERE id=$1",[test.id])
+      else if(outcome==='uncertain')await db.query("UPDATE payout_verification_tests SET status='RECONCILIATION_REQUIRED',failure_code='SIMULATED_TIMEOUT' WHERE id=$1",[test.id])
+      else await applyPayout(test,{id:`simulation_${test.id}`,amount:50,currency:'eur',status:'paid',livemode:false,destination:test.provider_bank_id,metadata:{payoutVerificationId:test.id},statement_descriptor:'FOYALSTAYS.FR'},`simulation_${test.id}`)
+      return safeTest((await db.query('SELECT * FROM payout_verification_tests WHERE id=$1',[test.id])).rows[0])
+    }
+    let remoteStarted=false
+    try {
+      const adapter=provider()
+      await adapter.check(permission,bank)
+      // Persist PROCESSING before any external write. A timeout is never retried automatically.
+      remoteStarted=true
+      const transfer=await adapter.transfer(test)
+      if(!transfer?.id)throw problem('TRANSFER_UNCERTAIN','Résultat du transfert incertain.')
+      await db.query('UPDATE payout_verification_tests SET provider_transfer_id=$2,updated_at=now() WHERE id=$1',[test.id,transfer.id])
+      const payout=await adapter.payout(test)
+      if(!payout?.id)throw problem('PAYOUT_UNCERTAIN','Résultat du virement incertain.')
+      await db.query("UPDATE payout_verification_tests SET provider_payout_id=$2,status=CASE WHEN status='PROCESSING' THEN 'PENDING' ELSE status END,provider_status=$3,updated_at=now() WHERE id=$1",[test.id,payout.id,payout.status])
+      // A successful HTTP response is not proof of settlement: only authenticated
+      // webhook/retrieval below can produce SUCCEEDED.
+      await audit(db,test.id,userId,'submitted')
+    }catch(error){
+      const rejectedAmount=remoteStarted&&(error.param==='amount'||error.code==='amount_too_small')
+      const rejectedDescriptor=remoteStarted&&error.param==='statement_descriptor'
+      const failureCode=rejectedAmount?'PAYOUT_AMOUNT_REJECTED':rejectedDescriptor?'PAYOUT_DESCRIPTOR_REJECTED':remoteStarted?'PROVIDER_RESULT_UNCERTAIN':'PRECHECK_FAILED'
+      const failureMessage=rejectedAmount?'Le prestataire refuse le montant fixe de 0,50 EUR. Aucun montant ne sera augmenté ; rapprochement des fonds obligatoire.':rejectedDescriptor?'Le prestataire refuse le libellé FOYALSTAYS.FR. Aucun libellé ne sera remplacé ; rapprochement des fonds obligatoire.':remoteStarted?'Résultat incertain : rapprochement obligatoire, aucun nouvel envoi.':error.precheck?error.message:'Contrôle préalable refusé. Vérifiez le compte Stripe, la banque, le solde et le prestataire.'
+      await db.query("UPDATE payout_verification_tests SET status=$2,failure_code=$3,failure_message=$4,reconciliation_status=$5,updated_at=now() WHERE id=$1 AND success_locked_at IS NULL",[test.id,remoteStarted?'RECONCILIATION_REQUIRED':'FAILED',failureCode,failureMessage,remoteStarted?'review_required':'pending'])
+      await audit(db,test.id,userId,remoteStarted?'uncertain':'precheck_failed',{code:remoteStarted?'PROVIDER_RESULT_UNCERTAIN':'PRECHECK_FAILED'})
+    }
+    return safeTest((await db.query('SELECT * FROM payout_verification_tests WHERE id=$1',[test.id])).rows[0])
+  }
+  async function applyPayout(test,payout,eventId=null) {
+    if(payout.amount!==50||payout.currency!=='eur'||payout.livemode!==(config.environment==='production')||payout.metadata?.payoutVerificationId!==test.id||payout.destination!==test.provider_bank_id||!payout.id||payout.statement_descriptor!=='FOYALSTAYS.FR')throw problem('PAYOUT_MISMATCH','Le résultat du prestataire ne correspond pas au virement attendu.')
+    const client=await db.connect()
+    try {
+      await client.query('BEGIN')
+      const current=(await client.query('SELECT * FROM payout_verification_tests WHERE id=$1 FOR UPDATE',[test.id])).rows[0]
+      if(current.provider_payout_id&&current.provider_payout_id!==payout.id)throw problem('PAYOUT_MISMATCH','Référence de virement inattendue.')
+      if(eventId){const inserted=await client.query('INSERT INTO payout_verification_events (event_id,test_id,event_type) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING RETURNING event_id',[eventId,test.id,payout.status]);if(!inserted.rowCount){await client.query('COMMIT');return}}
+      let next=current.status
+      if(payout.status==='paid'&&current.status!=='REVERSED')next='SUCCEEDED'
+      else if(['failed','canceled'].includes(payout.status))next=current.success_locked_at?'REVERSED':'FAILED'
+      else if(!current.success_locked_at&&!['FAILED','REVERSED'].includes(current.status))next='PENDING'
+      const fee=typeof payout.balance_transaction==='object'?payout.balance_transaction?.fee:null
+      const matched=next==='SUCCEEDED'&&Number.isInteger(fee)&&fee>=0&&fee<=config.maxFeeCents
+      await client.query(`UPDATE payout_verification_tests SET status=$2,provider_payout_id=$3,provider_status=$4,
+        succeeded_at=CASE WHEN $2='SUCCEEDED' THEN COALESCE(succeeded_at,now()) ELSE succeeded_at END,
+        success_locked_at=CASE WHEN $2='SUCCEEDED' THEN COALESCE(success_locked_at,now()) ELSE success_locked_at END,
+        completed_at=CASE WHEN $2 IN ('SUCCEEDED','FAILED','REVERSED') THEN now() ELSE completed_at END,
+        fee_cents=$5,reconciliation_status=$6,updated_at=now(),failure_code=CASE WHEN $2='REVERSED' THEN 'FUNDS_RETURNED' WHEN $2='FAILED' THEN 'PROVIDER_FAILED' ELSE NULL END,
+        failure_message=CASE WHEN $2='REVERSED' THEN 'Fonds retournés après versement. Contrôle administratif obligatoire.' WHEN $2='FAILED' THEN 'Échec confirmé par le prestataire.' ELSE NULL END WHERE id=$1`,[test.id,next,payout.id,payout.status,Number.isInteger(fee)?fee:null,matched?'matched':next==='REVERSED'||Number.isInteger(fee)&&fee>config.maxFeeCents?'review_required':'pending'])
+      if(test.provider==='stripe'&&next==='SUCCEEDED') {
+        await client.query(`INSERT INTO financial_transactions (kind,amount_cents,status,idempotency_key,metadata) VALUES ('adjustment',-50,'posted',$1,$2) ON CONFLICT (idempotency_key) DO NOTHING`,[`payout-verification:${test.id}`,JSON.stringify({category:'Vérification bancaire – Virement de test',testId:test.id,beneficiaryId:test.superhost_id,fundingAccount:test.funding_account,accountingPolicyReference:test.accounting_policy_reference,providerReference:payout.id,vatTreatment:'requires_approved_policy'})])
+        if(Number.isInteger(fee)&&fee>0)await client.query(`INSERT INTO financial_transactions (kind,amount_cents,status,idempotency_key,metadata) VALUES ('adjustment',$1,'posted',$2,$3) ON CONFLICT (idempotency_key) DO NOTHING`,[-fee,`payout-verification-fee:${test.id}`,JSON.stringify({category:'Frais de vérification bancaire',testId:test.id,accountingPolicyReference:test.accounting_policy_reference})])
+      }
+      if(next==='SUCCEEDED'&&!current.notification_id) {
+        const notification=(await client.query("INSERT INTO notifications (user_id,kind,payload) VALUES ($1,'payout_verification',$2) RETURNING id",[test.superhost_id,JSON.stringify({title:'Confirmation de votre virement de vérification',message:`${test.provider==='simulation'?'SIMULATION — ':''}Votre virement de vérification de 0,50 € a été déclaré effectué par notre prestataire de paiement. Libellé demandé : FOYALSTAYS.FR. Vous pouvez désormais consulter le statut de vos virements depuis votre espace Superhôte.`,testId:test.id})])).rows[0]
+        await client.query('UPDATE payout_verification_tests SET notification_id=$2 WHERE id=$1',[test.id,notification.id])
+      }
+      if(next==='REVERSED'&&current.status!=='REVERSED') {
+        await client.query("INSERT INTO notifications (user_id,kind,payload) SELECT id,'payout_verification_alert',$1 FROM users WHERE role='superhost' AND is_active",[JSON.stringify({title:'Virement de vérification retourné',testId:test.id,message:'Rapprochement bancaire requis. Le droit au test reste verrouillé.'})])
+        if(test.provider==='stripe')await client.query(`INSERT INTO financial_transactions (kind,amount_cents,status,idempotency_key,metadata) VALUES ('adjustment',50,'posted',$1,$2) ON CONFLICT DO NOTHING`,[`payout-verification-return:${test.id}`,JSON.stringify({category:'Retour de vérification bancaire',testId:test.id,providerReference:payout.id,accountingPolicyReference:test.accounting_policy_reference})])
+      }
+      await audit(client,test.id,null,'provider_status',{status:next})
+      await client.query('COMMIT')
+    }catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+    await deliverNotice(test.id)
+  }
+  async function deliverNotice(id) {
+    const claimed=(await db.query("UPDATE payout_verification_tests SET email_status='sending' WHERE id=$1 AND status='SUCCEEDED' AND email_status='not_sent' RETURNING superhost_id,provider",[id])).rows[0]
+    if(!claimed)return
+    try {const sent=await notify(claimed.superhost_id,claimed.provider==='simulation');await db.query('UPDATE payout_verification_tests SET email_status=$2 WHERE id=$1',[id,sent?'sent':'uncertain'])}
+    catch {await db.query("UPDATE payout_verification_tests SET email_status='uncertain' WHERE id=$1",[id])}
+  }
+  async function reconcile(userId) {
+    const {test}=await snapshot(userId)
+    if(!test)throw problem('NOT_FOUND','Aucun virement à rapprocher.',404)
+    if(test.provider==='simulation')return safeTest(test)
+    if(!['production','staging'].includes(config.environment)||config.stripeMode!==(config.environment==='production'?'live':'test'))throw problem('ENVIRONMENT_MISMATCH','Le rapprochement doit utiliser le même environnement Stripe.',503)
+    const adapter=provider()
+    const payout=test.provider_payout_id?await adapter.retrieve(test):await adapter.find(test)
+    if(!payout){await db.query("UPDATE payout_verification_tests SET status='RECONCILIATION_REQUIRED',reconciliation_status='review_required' WHERE id=$1 AND success_locked_at IS NULL",[test.id]);throw problem('RECONCILIATION_REQUIRED','Aucun versement identifié de façon certaine. Aucun nouvel envoi ne sera effectué.')}
+    await applyPayout(test,payout)
+    return safeTest((await db.query('SELECT * FROM payout_verification_tests WHERE id=$1',[test.id])).rows[0])
+  }
+  async function webhook(event) {
+    if(!['payout.created','payout.updated','payout.paid','payout.failed','payout.canceled'].includes(event.type))return false
+    const id=event.data?.object?.metadata?.payoutVerificationId
+    if(!uuid.safeParse(id).success)return false
+    const test=(await db.query('SELECT * FROM payout_verification_tests WHERE id=$1',[id])).rows[0]
+    if(!test||test.provider!=='stripe'||test.environment!==config.environment||event.account!==test.provider_account_id||event.livemode!==(config.environment==='production')||event.data.object.amount!==50||event.data.object.currency!=='eur'||event.data.object.destination!==test.provider_bank_id)throw problem('EVENT_MISMATCH','Événement bancaire non conforme.',400)
+    // Retrieve authoritative current state: webhook arrival order is not state order.
+    const payout=await provider().retrieve({...test,provider_payout_id:event.data.object.id})
+    await applyPayout(test,payout,event.id)
+    return true
+  }
+  return {snapshot,start,reconcile,webhook,applyPayout}
+}
+
+export function registerPayoutVerification(app,auth,admin,route,{getStripe,notify}={}) {
+  const config=payoutVerificationConfig()
+  const service=createPayoutVerificationService({config,getProvider:()=>stripeVerificationProvider(getStripe(),config),notify})
+  const guard=async(req,res,next)=>{const user=(await pool.query("SELECT 1 FROM users WHERE id=$1 AND role='superhost' AND is_active AND email_verified_at IS NOT NULL",[req.userId])).rowCount;if(!user)return res.status(403).json({error:'Superhôte autorisé requis.'});next()}
+  const limited=rateLimit({windowMs:15*60*1000,limit:8,standardHeaders:'draft-8',legacyHeaders:false,keyGenerator:req=>req.userId,message:{error:'Trop de tentatives de vérification bancaire.'}})
+  const wrap=fn=>route(async(req,res)=>{try {await fn(req,res)}catch(error){if(error.status)return res.status(error.status).json({error:error.message,code:error.code});throw error}})
+  app.get('/api/admin/payout-verification',auth,admin,route(guard),wrap(async(req,res)=>{
+    const {bank,permission,test}=await service.snapshot(req.userId)
+    res.json({currentUserId:req.userId,canApprove:config.approvers.includes(req.userId),bank,providerAccount:permission?{id:permission.provider_account_id,authorized:permission.enabled,updatedAt:permission.approved_at}:null,test:safeTest(test),bankChanged:!!test&&test.bank_account_id!==bank?.id,environment:config.environment,canExecute:verificationExecutionAllowed(config)&&!!permission?.enabled&&permission.bank_account_id===bank?.id&&!test,canSimulate:config.environment!=='production'&&!test,amountCents:50,currency:'EUR',descriptor:'FOYALSTAYS.FR',eligibility:!bank?'Compte bancaire manquant':!permission?.enabled?'Autorisation et rattachement Stripe requis':!verificationExecutionAllowed(config)?'Virements de vérification désactivés':test?'Une demande existe déjà':'Contrôles du prestataire requis avant exécution'})
+  }))
+  app.post('/api/admin/payout-verification',auth,admin,route(guard),limited,wrap(async(req,res)=>{z.object({}).strict().parse(req.body);res.status(201).json({test:await service.start(req.userId,{authIssuedAt:req.authIssuedAt})})}))
+  app.post('/api/admin/payout-verification/simulate',auth,admin,route(guard),limited,wrap(async(req,res)=>{const input=z.object({outcome:z.enum(['success','failure','uncertain']).default('success')}).strict().parse(req.body);res.status(201).json({test:await service.start(req.userId,{simulation:true,outcome:input.outcome})})}))
+  app.post('/api/admin/payout-verification/reconcile',auth,admin,route(guard),limited,wrap(async(req,res)=>{z.object({}).strict().parse(req.body);res.json({test:await service.reconcile(req.userId)})}))
+  app.post('/api/admin/payout-verification/check',auth,admin,route(guard),limited,wrap(async(req,res)=>{
+    z.object({}).strict().parse(req.body)
+    if(config.environment==='development'||!['test','live'].includes(config.stripeMode))throw problem('PROVIDER_DISABLED','Contrôle Stripe indisponible : simulation locale uniquement.',503)
+    const {permission,bank}=await service.snapshot(req.userId)
+    if(!permission?.enabled||!bank||permission.bank_account_id!==bank.id)throw problem('NOT_CONFIGURED','Autorisation et rattachement bancaire requis.')
+    try {const result=await stripeVerificationProvider(getStripe(),config).check(permission,bank);res.json({...result,checkedAt:new Date().toISOString()})}
+    catch(error){throw problem(error.precheck?error.code:'PROVIDER_UNAVAILABLE',error.precheck?error.message:'Prestataire indisponible. Aucun virement exécuté.',503)}
+  }))
+  app.post('/api/admin/payout-verification/:testId/authorize-retry',auth,admin,route(guard),limited,wrap(async(req,res)=>{
+    if(!config.approvers.includes(req.userId))throw problem('FORBIDDEN','Autorisation administrative explicite requise.',403)
+    z.object({}).strict().parse(req.body)
+    const test=(await pool.query('SELECT * FROM payout_verification_tests WHERE id=$1 AND environment=$2',[uuid.parse(req.params.testId),config.environment])).rows[0]
+    if(!test)throw problem('NOT_FOUND','Demande introuvable.',404)
+    res.json({test:await service.start(test.superhost_id,{retry:true,approvedBy:req.userId,authIssuedAt:req.authIssuedAt})})
+  }))
+  app.get('/api/admin/payout-verification/supervision',auth,admin,route(guard),wrap(async(req,res)=>{
+    const status=z.enum(['NOT_TESTED','PROCESSING','PENDING','SUCCEEDED','FAILED','RECONCILIATION_REQUIRED','REVERSED']).optional().parse(req.query.status)
+    const result=await pool.query(`SELECT t.id,t.superhost_id,u.full_name,t.status,t.amount_cents,t.environment,t.provider_payout_id,t.succeeded_at,t.failure_message,t.reconciliation_status,t.bank_last4 FROM payout_verification_tests t JOIN users u ON u.id=t.superhost_id WHERE ($1::text IS NULL OR t.status=$1) ORDER BY t.requested_at DESC LIMIT 500`,[status||null]);res.json({tests:result.rows})
+  }))
+  app.put('/api/admin/payout-verification/permissions/:userId',auth,admin,route(guard),limited,wrap(async(req,res)=>{
+    if(!config.approvers.includes(req.userId))throw problem('FORBIDDEN','Autorisation réservée aux responsables explicitement désignés par la plateforme.',403)
+    const target=uuid.parse(req.params.userId)
+    const input=z.object({bankAccountId:uuid,providerAccountId:z.string().regex(/^acct_[A-Za-z0-9]+$/),providerBankId:z.string().regex(/^ba_[A-Za-z0-9]+$/),fundingAccount:z.string().trim().min(1).max(160),accountingPolicyReference:z.string().trim().min(1).max(160),enabled:z.boolean()}).strict().parse(req.body)
+    const bank=(await pool.query("SELECT b.* FROM account_payout_methods b JOIN users u ON u.id=b.user_id WHERE b.id=$1 AND b.user_id=$2 AND b.status='active' AND u.role='superhost' AND u.is_active AND u.email_verified_at IS NOT NULL",[input.bankAccountId,target])).rows[0]
+    if(!bank)throw problem('BANK_MISSING','Compte bancaire bénéficiaire introuvable.')
+    const permission={provider_account_id:input.providerAccountId,provider_bank_id:input.providerBankId}
+    try {await stripeVerificationProvider(getStripe(),config).check(permission,bank)}catch(error){throw problem(error.precheck?error.code:'PROVIDER_UNAVAILABLE',error.precheck?error.message:'Le rattachement ne peut pas être vérifié auprès de Stripe.',503)}
+    const client=await pool.connect();try {await client.query('BEGIN');await client.query(`INSERT INTO payout_verification_permissions (superhost_id,environment,bank_account_id,provider_account_id,provider_bank_id,funding_account,accounting_policy_reference,approved_by,enabled) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) ON CONFLICT (superhost_id,environment) DO UPDATE SET bank_account_id=EXCLUDED.bank_account_id,provider_account_id=EXCLUDED.provider_account_id,provider_bank_id=EXCLUDED.provider_bank_id,funding_account=EXCLUDED.funding_account,accounting_policy_reference=EXCLUDED.accounting_policy_reference,approved_by=EXCLUDED.approved_by,enabled=EXCLUDED.enabled,approved_at=now()`,[target,config.environment,bank.id,input.providerAccountId,input.providerBankId,input.fundingAccount,input.accountingPolicyReference,req.userId,input.enabled]);await audit(client,null,req.userId,'permission_updated',{superhostId:target,environment:config.environment,enabled:input.enabled});await client.query('COMMIT')}catch(error){await client.query('ROLLBACK');throw error}finally{client.release()}
+    res.json({configured:true})
+  }))
+  return service
+}
