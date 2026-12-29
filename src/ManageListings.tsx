@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmDialog'
 import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
 import { ArrowRight, Home, Pencil, Pause, Play, Trash2 } from 'lucide-react'
@@ -29,7 +30,7 @@ export default function ManageListings({ token, onClose, onCreate, admin = false
 
   const change = async (listing: ManagedStay, action: 'pause' | 'resume' | 'delete') => {
     if (busy) return
-    if (action === 'delete' && !window.confirm(`Supprimer l’annonce « ${listing.title} » ? Les réservations et historiques financiers seront conservés.`)) return
+    if (action === 'delete' && !(await confirmAction(`Supprimer l’annonce « ${listing.title} » ? Les réservations et historiques financiers seront conservés.`))) return
     setBusy(true); setError(''); setNotice('')
     try {
       await apiRequest(`${admin ? '/admin/listings' : '/host/listings'}/${listing.id}`, token, action === 'delete' ? { method: 'DELETE' } : { method: 'PATCH', body: JSON.stringify({ status: action === 'pause' ? 'paused' : 'published' }) })

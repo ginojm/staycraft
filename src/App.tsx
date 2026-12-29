@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmDialog'
 import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
@@ -663,7 +664,7 @@ function App() {
 
   const cancelBooking = async (booking: Booking) => {
     if (!canCancelBooking(booking) || cancellingBookingId) return
-    if (!window.confirm('Annuler cette réservation ? Les dates seront libérées. Si vous avez déjà payé, cette action ne déclenche pas de remboursement automatique.')) return
+    if (!(await confirmAction('Annuler cette réservation ? Les dates seront libérées. Si vous avez déjà payé, cette action ne déclenche pas de remboursement automatique.'))) return
     setCancellingBookingId(booking.id)
     try {
       await apiRequest(`/bookings/${booking.id}/cancel`, token, { method: 'POST' })
@@ -1102,7 +1103,7 @@ function MessagesPanel({
       {mutationError && <ErrorSnackbar>{mutationError}</ErrorSnackbar>}
       {contextMenu && <div className="message-context-menu" role="menu" style={{ left: contextMenu.x, top: contextMenu.y }}>
         <button role="menuitem" disabled={mutationBusy} onClick={() => { setEditingMessage({ id: contextMenu.message.id, conversationId: contextMenu.conversationId, body: contextMenu.message.text }); setContextMenu(null) }}>Modifier</button>
-        <button role="menuitem" disabled={mutationBusy} onClick={() => { if (window.confirm('Supprimer définitivement ce message ?')) void mutateMessage(contextMenu.conversationId, contextMenu.message.id, null) }}>Supprimer</button>
+        <button role="menuitem" disabled={mutationBusy} onClick={async () => { if ((await confirmAction('Supprimer définitivement ce message ?'))) void mutateMessage(contextMenu.conversationId, contextMenu.message.id, null) }}>Supprimer</button>
       </div>}
       {editingMessage && <Modal title="Modifier le message" onClose={() => { if (!mutationBusy) setEditingMessage(null) }}><form className="dialog-form" onSubmit={(event) => { event.preventDefault(); void mutateMessage(editingMessage.conversationId, editingMessage.id, editingMessage.body) }}><textarea aria-label="Message à modifier" rows={6} maxLength={5000} required value={editingMessage.body} onChange={(event) => setEditingMessage({ ...editingMessage, body: event.target.value })} /><button className="button-dark" disabled={mutationBusy}>Enregistrer</button></form></Modal>}
       <div className="messages-heading">

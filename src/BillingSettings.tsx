@@ -1,3 +1,4 @@
+import { confirmAction } from './ConfirmDialog'
 import PaginatedTable from './PaginatedTable'
 import ErrorSnackbar from './ErrorSnackbar'
 import { useEffect, useState } from 'react'
@@ -20,13 +21,13 @@ const initialEntity: Entity = { legalName: 'GINOT-IMMO SAS', tradingName: 'Foyal
 
 export default function BillingSettings({ token }: { token: string }) {
   const removeBillingItem=async(path:string,description:string)=>{
-    if(!window.confirm(`Supprimer ${description} ? Cette suppression est définitive.`))return
+    if(!(await confirmAction(`Supprimer ${description} ? Cette suppression est définitive.`)))return
     setBusy(true);setError('');setNotice('')
     try { await apiRequest(path,token,{method:'DELETE'});await load();setNotice('Suppression effectuée.') }
     catch(reason){setError(reason instanceof Error?reason.message:'Suppression impossible.')}finally{setBusy(false)}
   }
   const deleteStatement=async(id:string,owner:string)=>{
-    if(!window.confirm(`Supprimer le relevé de « ${owner} » ? Cette suppression est définitive.`))return
+    if(!(await confirmAction(`Supprimer le relevé de « ${owner} » ? Cette suppression est définitive.`)))return
     setBusy(true);setError('');setNotice('')
     try { await apiRequest(`/admin/billing/statements/${id}`,token,{method:'DELETE'});await load();setNotice('Relevé supprimé.') }
     catch(reason){setError(reason instanceof Error?reason.message:'Suppression impossible.')}finally{setBusy(false)}
@@ -48,7 +49,7 @@ export default function BillingSettings({ token }: { token: string }) {
   useEffect(() => { if (data?.entity) setVatRate(String(data.entity.vatDefaultRateBps / 100).replace('.', ',')) }, [data?.entity])
   useEffect(() => { void load() }, [token])
   const uploadLeaseDocument = async (leaseId: string, file: File) => { setBusy(true); setError(''); try { const attachments = await readAttachments([file]); await apiRequest(`/admin/billing/leases/${leaseId}/documents`, token, { method: 'POST', body: JSON.stringify({ attachments }) }); setNotice('Copie du contrat ajoutée.'); await load() } catch (reason) { setError(reason instanceof Error ? reason.message : 'Ajout du document impossible.') } finally { setBusy(false) } }
-  const deleteLease = async (leaseId: string, title: string) => { if (!window.confirm(`Supprimer le suivi du bail pour « ${title} » ?`)) return; setBusy(true); setError(''); try { await apiRequest(`/admin/billing/leases/${leaseId}`, token, { method: 'DELETE' }); setNotice('Suivi de contrat supprimé.'); await load() } catch (reason) { setError(reason instanceof Error ? reason.message : 'Suppression impossible.') } finally { setBusy(false) } }
+  const deleteLease = async (leaseId: string, title: string) => { if (!(await confirmAction(`Supprimer le suivi du bail pour « ${title} » ?`))) return; setBusy(true); setError(''); try { await apiRequest(`/admin/billing/leases/${leaseId}`, token, { method: 'DELETE' }); setNotice('Suivi de contrat supprimé.'); await load() } catch (reason) { setError(reason instanceof Error ? reason.message : 'Suppression impossible.') } finally { setBusy(false) } }
   const saveEntity = async (event: React.FormEvent) => { event.preventDefault(); setBusy(true); setError(''); try { const result = await apiRequest<{ mode: 'created' | 'updated' | 'new_version' }>(configurationRequired ? '/admin/billing/legal-entities' : '/admin/billing/legal-entities/current', token, { method: configurationRequired ? 'POST' : 'PATCH', body: JSON.stringify({ ...entity, vatDefaultRateBps: Math.round(Number(vatRate.replace(',', '.')) * 100) }) }); setNotice(result.mode === 'created' ? 'Identité juridique configurée.' : result.mode === 'new_version' ? 'Une nouvelle version juridique a été créée pour préserver les anciennes factures.' : 'Identité légale actuelle modifiée.'); await load() } catch (reason) { setError(reason instanceof Error ? reason.message : 'Enregistrement impossible.') } finally { setBusy(false) } }
   const saveLease = async (event: React.FormEvent) => { event.preventDefault(); setBusy(true); setError(''); try { await apiRequest('/admin/billing/leases', token, { method: 'POST', body: JSON.stringify({ ...lease, variableRentBps: Math.round(Number(lease.variableRentBps) * 100) }) }); setNotice('Bail commercial enregistré. Le propriétaire est récupéré depuis l’hôte du logement.'); await load() } catch (reason) { setError(reason instanceof Error ? reason.message : 'Enregistrement impossible.') } finally { setBusy(false) } }
   const generateStatement = async () => { setBusy(true); setError(''); try { await apiRequest('/admin/billing/statements/generate', token, { method: 'POST', body: JSON.stringify(period) }); setNotice('Relevés mensuels générés.'); await load() } catch (reason) { setError(reason instanceof Error ? reason.message : 'Génération impossible.') } finally { setBusy(false) } }

@@ -30,6 +30,16 @@ test('legal entity current API: initial setup, authorization, revisions and invo
     assert.equal((await request('/current', 'GET', null, null)).status, 401)
     for (const id of [userId, hostId, inactiveId]) assert.equal((await request('/current', 'PATCH', {}, id)).status, 403)
     const empty = await request('/current'); assert.equal(empty.status, 200); assert.deepEqual(await empty.json(), { entity: null, configurationRequired: true, hasScheduledEntity: false })
+    const usersApi=`http://127.0.0.1:${api.address().port}/api/admin/users`
+    const deleteUser=(target,id=adminId)=>fetch(`${usersApi}/${target}`,{method:'DELETE',headers:{authorization:`Bearer ${token(id)}`}})
+    const emptyUser=randomUUID()
+    await pool.query("INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,'Delete isolated',$2,'user',true,now())",[emptyUser,`${emptyUser}@example.invalid`])
+    assert.equal((await deleteUser(emptyUser,userId)).status,403)
+    assert.equal((await deleteUser(adminId)).status,409)
+    assert.equal((await deleteUser(inactiveId)).status,409)
+    assert.equal((await deleteUser('invalid')).status,400)
+    assert.equal((await deleteUser(emptyUser)).status,200)
+    assert.equal((await deleteUser(emptyUser)).status,404)
     const today = new Date().toISOString().slice(0, 10)
     const data = { legalName: 'GINOT-IMMO SAS', tradingName: 'FoyalStays', legalForm: 'SAS', registrationNumber: 'TEST ISOLATED', vatNumber: '', addressLine: 'Adresse de test isolé', postalCode: '00000', city: 'Test', country: 'France', vatRegime: 'normal', vatDefaultRateBps: 850, invoicePrefix: 'TEST', validFrom: today, shareCapital: '1000.00', siren: '123456789', siret: '12345678900001', rcs: 'RCS TEST', billingEmail: 'billing@example.invalid', billingPhone: '0000000000', logoUrl: 'https://example.invalid/logo.png', legalNotices: 'Mentions de test uniquement' }
     const missing = await request('/current', 'PATCH', data); assert.equal(missing.status, 409); assert.equal((await missing.json()).code, 'LEGAL_ENTITY_NOT_CONFIGURED')
@@ -56,6 +66,8 @@ test('legal entity current API: initial setup, authorization, revisions and invo
     assert.equal(leaseResponse.status,201)
     const lease=(await leaseResponse.json()).lease
     assert.equal(lease.legal_validation_status,'pending')
+    assert.equal((await deleteUser(hostId)).status,409)
+    assert.equal((await pool.query('SELECT id FROM commercial_leases WHERE id=$1',[lease.id])).rowCount,1)
     const approval={legalValidationStatus:'validated',accountingValidationStatus:'validated',bankingValidationStatus:'validated'}
     for(const id of [userId,hostId,inactiveId]) assert.equal((await leaseRequest(`/leases/${lease.id}`,'PATCH',approval,id)).status,403)
     assert.equal((await leaseRequest(`/leases/${lease.id}`,'PATCH',{ownerPayoutsEnabled:true})).status,409)

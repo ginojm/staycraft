@@ -1222,6 +1222,32 @@ app.get('/api/admin/users', requireAuth, requireSuperhost, asyncRoute(async (_re
 }))
 
 const accountStatusSchema = z.object({ active: z.boolean() })
+app.delete('/api/admin/users/:userId', requireAuth, requireSuperhost, validateUuidParam('userId'), asyncRoute(async (req, res) => {
+  if (req.params.userId === req.userId) return res.status(409).json({ error: 'Vous ne pouvez pas supprimer votre propre compte.' })
+  const client = await pool.connect()
+  try {
+    await client.query('BEGIN')
+    const user = (await client.query('SELECT id,role FROM users WHERE id=$1 FOR UPDATE', [req.params.userId])).rows[0]
+    if (!user) { await client.query('ROLLBACK'); return res.status(404).json({ error: 'Utilisateur introuvable.' }) }
+    if (user.role === 'superhost') { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Un compte superhôte ne peut pas être supprimé.' }) }
+    // Inspect every FK, including cascading ones: never cascade-delete business data.
+    const references = await client.query(`SELECT ns.nspname AS schema_name, rel.relname AS table_name, a.attname AS column_name
+      FROM pg_constraint c JOIN pg_class rel ON rel.oid=c.conrelid JOIN pg_namespace ns ON ns.oid=rel.relnamespace
+      JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=ANY(c.conkey)
+      WHERE c.contype='f' AND c.confrelid='users'::regclass`)
+    const quote = value => '"' + value.replaceAll('"', '""') + '"'
+    for (const reference of references.rows) {
+      const related = await client.query(`SELECT 1 FROM ${quote(reference.schema_name)}.${quote(reference.table_name)} WHERE ${quote(reference.column_name)}=$1 LIMIT 1`, [user.id])
+      if (related.rowCount) { await client.query('ROLLBACK'); return res.status(409).json({ error: 'Ce compte est lié à des données existantes. Désactivez-le plutôt que de supprimer son historique.' }) }
+    }
+    await client.query('DELETE FROM users WHERE id=$1', [user.id])
+    await client.query('COMMIT'); res.json({ deleted: user.id })
+  } catch (error) {
+    await client.query('ROLLBACK')
+    if (error.code === '23503') return res.status(409).json({ error: 'Ce compte est lié à des données existantes et ne peut pas être supprimé.' })
+    throw error
+  } finally { client.release() }
+}))
 app.patch('/api/admin/users/:userId/status', requireAuth, requireSuperhost, validateUuidParam('userId'), validate(accountStatusSchema), asyncRoute(async (req, res) => {
   if (req.params.userId === req.userId) return res.status(400).json({ error: 'Le superhôte ne peut pas désactiver son propre compte.' })
   const { rows } = await pool.query(
