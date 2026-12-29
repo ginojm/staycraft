@@ -10,6 +10,13 @@ const asInput = (row) => Object.fromEntries(Object.entries(columns).map(([column
 
 export function registerTaxAdmin(app,auth,admin,route) {
   app.get('/api/geography/communes',auth,route(async (_req,res)=>res.json({communes})))
+  app.get('/api/admin/pricing/tax-exercises',auth,admin,route(async(_req,res)=>{
+    const exercises=(await pool.query(`SELECT EXTRACT(YEAR FROM (CURRENT_TIMESTAMP AT TIME ZONE 'America/Martinique'))::int AS current,
+      EXTRACT(YEAR FROM COALESCE(min(valid_from),(CURRENT_TIMESTAMP AT TIME ZONE 'America/Martinique')::date))::int AS minimum FROM tourist_tax_rules`)).rows[0]
+    exercises.maximum=exercises.current+1
+    exercises.minimum=Math.min(exercises.minimum,exercises.maximum)
+    res.json({exercises})
+  }))
   app.get('/api/admin/pricing/tax-control',auth,admin,route(async(req,res)=>{
     const year=z.coerce.number().int().min(2000).max(2100).parse(req.query.year??new Date().getFullYear())
     const rules=(await pool.query(`SELECT t.*, ${fiscalDateColumns('t')} FROM tourist_tax_rules t ORDER BY t.valid_from,t.id`)).rows
@@ -19,13 +26,20 @@ export function registerTaxAdmin(app,auth,admin,route) {
       if(!item.listing_id) anomalies.push('Profil fiscal absent.')
       if(!item.enabled) anomalies.push('Taxe de séjour non activée.')
       const geo=geographyError(item);if(geo)anomalies.push(geo)
-      const applicable=rules.filter((rule)=>taxRuleMatchesProfile(rule,item)&&(!item.tax_rule_id||rule.id===item.tax_rule_id))
+      const applicable=rules.filter((rule)=>taxRuleMatchesProfile(rule,item)&&(!item.tax_rule_id||rule.id===item.tax_rule_id)&&rule.valid_from<=`${year}-12-31`&&(!rule.valid_to||rule.valid_to>=`${year}-01-01`))
       const coverage=fiscalCoverage(applicable,item,`${year}-01-01`,`${year}-12-31`)
       if(coverage.gaps.length)anomalies.push('Périodes sans tarif validé.')
       if(coverage.conflicts.length)anomalies.push('Tarifs validés concurrents.')
       return {id:item.id,hasTaxProfile:!!item.listing_id,title:item.title,commune:item.commune||item.city,codeInsee:item.code_insee,classification:item.accommodation_category==='palace'?'palace':String(item.stars??0),enabled:!!item.enabled,rules:applicable.map(({id,valid_from,valid_to,status})=>({id,valid_from,valid_to,status})),...coverage,anomalies}
     })
     res.json({year,listings:control})
+  }))
+  app.get('/api/admin/pricing/tax-register',auth,admin,route(async(req,res)=>{
+    const year=z.coerce.number().int().min(2000).max(2100).parse(req.query.year??new Date().getFullYear())
+    const rules=(await pool.query(`SELECT t.*, ${fiscalDateColumns('t')} FROM tourist_tax_rules t
+      WHERE t.valid_from<=make_date($1,12,31) AND (t.valid_to IS NULL OR t.valid_to>=make_date($1,1,1))
+      ORDER BY t.valid_from DESC,t.created_at DESC,t.id`,[year])).rows
+    res.json({year,rules})
   }))
   const save=(updating)=>route(async(req,res)=>{
     if(updating&&!z.uuid().safeParse(req.params.ruleId).success)return res.status(400).json({error:'Identifiant invalide.'})

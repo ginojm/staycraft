@@ -27,6 +27,12 @@ const transporter = smtpHost
     })
   : null
 
+export async function sendPayoutVerificationNotice({to,simulated=false}) {
+  if(!transporter)return false
+  await transporter.sendMail({from:mailFrom,to,subject:`${simulated?'SIMULATION — ':''}Confirmation de votre virement de vérification`,text:`${simulated?'Simulation uniquement, aucun fonds déplacé.\n\n':''}Votre virement de vérification de 0,50 € a été déclaré effectué par notre prestataire de paiement.\n\nLibellé demandé : FOYALSTAYS.FR.\n\nVous pouvez désormais consulter le statut de vos virements depuis votre espace Superhôte.`})
+  return true
+}
+
 export async function sendBookingConfirmation({ to, guestName, title, checkIn, checkOut, total, invoiceNumber, invoiceUrl }) {
   if (!transporter) {
     console.warn('SMTP is not configured; booking confirmation email was not sent.')

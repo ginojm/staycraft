@@ -1,0 +1,12 @@
+.accounting-year-picker { display: flex; align-items: center; gap: 8px; width: 100%; min-width: 0; margin: 18px 0; }
+.accounting-year-viewport { flex: 1; min-width: 0; overflow-x: auto; scrollbar-width: thin; scroll-behavior: smooth; }
+.accounting-year-tabs { display: grid; grid-auto-flow: column; grid-auto-columns: minmax(58px,1fr); gap: 5px; }
+.accounting-year-tabs button { min-height: 40px; padding: 8px; border: 1px solid #ddd; border-radius: 8px; background: #fff; color: #555; font-size: 13px; font-weight: 600; }
+.accounting-year-tabs button[aria-selected='true'] { background: #222; border-color: #222; color: #fff; }
+.accounting-year-tabs button:hover:not(:disabled):not([aria-selected='true']) { background: #f7f7f7; border-color: #222; }
+.accounting-year-arrow { flex-shrink: 0; display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 1px solid #ddd; border-radius: 50%; background: #fff; color: #222; }
+.accounting-year-tabs.years-forward { animation: accounting-years-next .2s ease-out; }
+.accounting-year-tabs.years-backward { animation: accounting-years-previous .2s ease-out; }
+@keyframes accounting-years-next { from { opacity: .5; transform: translateX(14px); } to { opacity: 1; transform: translateX(0); } }
+@keyframes accounting-years-previous { from { opacity: .5; transform: translateX(-14px); } to { opacity: 1; transform: translateX(0); } }
+@media (prefers-reduced-motion: reduce) { .accounting-year-viewport { scroll-behavior: auto; }.accounting-year-tabs { animation: none !important; } }
