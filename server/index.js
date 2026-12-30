@@ -394,7 +394,8 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   }
 
   if(event.type.startsWith('payout.')) {
-    await payoutVerificationService.webhook(event)
+    try {await payoutVerificationService.webhook(event)}
+    catch(error){if(error.status)return res.status(error.status).json({error:error.message,code:error.code});throw error}
     return res.json({received:true})
   }
 
