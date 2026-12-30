@@ -23,5 +23,6 @@ export function isAuthorizedPayoutBeneficiary({user,bank,permission,approver},co
   return Boolean(payoutVerificationAccess(user,config).canViewOwn&&bank?.user_id===user.id&&
     permission?.superhost_id===user.id&&permission.environment===config.environment&&permission.enabled&&
     permission.bank_account_id===bank.id&&permission.provider_account_id&&permission.provider_bank_id&&
+    (permission.payout_mode!=='STRIPE_DIRECT'||permission.bank_fingerprint&&permission.bank_review_reference&&permission.provider_verified_at)&&
     permission.approved_by===approver?.id&&payoutVerificationAccess(approver,config).canApprove)
 }

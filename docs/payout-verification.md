@@ -8,30 +8,138 @@ de virement Stripe. Les comptes `account_payout_methods` restent chiffrés et
 seules les terminaisons IBAN/BIC sont exposées. Leur présence n’équivaut jamais
 à une vérification bancaire par Stripe.
 
-Aucun compte Connect n’était rattaché dans l’architecture initiale. Le nouveau
-module accepte un compte existant approuvé, créé et vérifié dans les interfaces
-sécurisées Stripe. Il ne crée ni compte Connect ni coordonnées externes, et ne
-modifie pas le circuit d’encaissement des réservations.
+Le module distingue **STRIPE_DIRECT** (compte principal et propre banque de la
+plateforme) et **STRIPE_CONNECT** (compte connecté et sa banque). GINOT-IMMO SAS
+doit utiliser STRIPE_DIRECT lorsque la banque est enregistrée sur le compte
+Stripe principal. Aucun compte Connect artificiel n’est créé. Les rattachements
+existants conservent STRIPE_CONNECT par migration additive. Aucun réglage Stripe
+ni circuit d’encaissement des réservations n’est modifié automatiquement.
 
 Le circuit implémenté est :
 
 1. Authentification d’un profil Superhôte (rôle technique admin) actif avec e-mail vérifié, et autorisation explicite
    de la plateforme enregistrée pour cet environnement et cette banque.
-2. Vérification du compte connecté et de son compte externe : versements autorisés,
-   capacité transfers active, pas de motif de désactivation, banque
+2. Vérification du compte principal ou connecté et de son compte externe : versements autorisés,
+   capacité transfers active en Connect seulement, pas de motif de désactivation, banque
    reconnue `verified` (une simple validation de format ne suffit pas), EUR, pays et terminaison IBAN concordants, versements manuels requis.
 3. Contrôle du solde disponible EUR de la plateforme et de la réserve de frais.
 4. Réservation durable de la demande et du budget en PostgreSQL, avant tout appel
    financier. Montant serveur **50 centimes EUR**, libellé **FOYALSTAYS.FR**.
-5. Transfer de 50 centimes vers le compte connecté avec clé d’idempotence persistante.
-6. Payout de 50 centimes vers le compte externe explicitement autorisé, avec une
-   autre clé persistante. Un Transfer n’est jamais considéré comme un virement réussi.
+5. Connect seulement : Transfer de 50 centimes vers le compte connecté avec clé persistante.
+   Direct : **aucun Transfer**, le solde de la plateforme alimente directement le payout.
+6. Payout de 50 centimes vers la destination explicitement autorisée, avec clé
+   persistante. L’option Stripe-Account est omise en Direct, présente en Connect.
 7. Confirmation uniquement par webhook authentifié et lecture de l’état courant
    Stripe, ou par rapprochement en lecture seule. La réponse de création est PENDING.
 
 Le propriétaire de la plateforme doit confirmer que le compte connecté et le
 type de service Stripe autorisent ce flux de fonds propres. Ce module n’assimile
 pas le loyer variable à une commission et ne finance aucune dette propriétaire.
+
+## Compte Stripe principal : vérification administrative et limites API
+
+### SDK et sources officielles vérifiés
+
+SDK installé : **stripe-node 23.1.0**, conservé sans mise à jour imposée.
+Son `AccountResource.retrieve(null)` appelle `GET /v1/account` (compte propre).
+Le test automatisé du SDK installé vérifie ce chemin et `POST /v1/payouts`.
+
+- [Création d’un payout vers sa propre banque](https://docs.stripe.com/api/payouts/create) : destination explicite, montant en centimes, EUR, méthode standard et libellé demandé.
+- [Lecture d’un compte](https://docs.stripe.com/api/accounts/retrieve).
+- [Lecture d’une banque externe](https://docs.stripe.com/api/external_account_bank_accounts/retrieve) : la documentation décrit essentiellement les comptes connectés, et ne garantit pas que toutes les données d’une banque principale sont accessibles à toutes les clés et tous les comptes.
+
+Le logiciel lit d’abord le compte propre via la clé courante. Il recherche la
+destination `ba_…` explicitement choisie dans `external_accounts.data`. Si elle
+n’est pas exposée, il essaie une lecture explicite par compte et identifiant de
+banque. Si Stripe interdit cette lecture, **le rattachement est refusé**. Le logiciel
+ne choisit jamais la banque par défaut ni la première banque de la liste.
+
+L’identité vérifiable est la combinaison : compte principal obtenu par la clé,
+identifiant bancaire exact, empreinte Stripe stable, titulaire et nom légal lorsqu’ils
+sont disponibles, pays FR/configuré, EUR, terminaison IBAN concordante, statut
+bank `verified`, référence et confirmation de revue du RIB par un administrateur
+désigné. L’enseigne commerciale n’est pas assimilée au nom légal. Un IBAN finissant
+par **2836**, seul, n’est jamais une preuve suffisante. Les noms et les quatre
+derniers caractères affichés viennent de la banque locale et de Stripe, pas de
+valeurs GINOT inventées ou automatiquement enregistrées par ce correctif.
+
+### Bouton « Rattacher au compte Stripe principal »
+
+Accessible uniquement au profil admin actif/vérifié explicitement désigné dans
+PAYOUT_TEST_APPROVER_IDS. Ce bouton ne paie rien et ne crée aucun compte Connect.
+
+1. Lire l’identité et les destinations masquées disponibles par l’API.
+2. Choisir explicitement `ba_…`, ou saisir l’identifiant obtenu et confirmé auprès
+   de Stripe si la liste est partielle. Ne pas saisir un IBAN complet dans une référence.
+3. Comparer le RIB professionnel dans les interfaces sécurisées, fournir une
+   référence administrative de cette revue et la confirmer explicitement.
+4. Fournir les références existantes de fonds propres et politique comptable.
+5. Enregistrer : le serveur vérifie Stripe, stocke compte/banque/empreinte, auteur,
+   référence de revue et date de vérification. Il ne modifie pas les droits au test.
+
+Une session de moins de cinq minutes est requise pour le rattachement Direct et
+pour l’exécution du test. Le mode, la banque et l’empreinte sont copiés dans la
+demande avant tout appel financier. Ils ne peuvent plus changer après un succès.
+
+Si la lecture du compte ou de la banque, le statut `verified`, l’empreinte ou une
+identité suffisante ne sont pas disponibles : demander à Stripe de confirmer les
+capacités de lecture de la clé et la procédure de vérification de la banque
+principale, et conserver le test bloqué. Une attestation manuelle fondée seulement
+sur 2836 ne contourne pas cette protection. Aucun fallback vers un Connect artificiel.
+
+La fréquence des virements du compte principal n’est ni modifiée ni imposée :
+aucun appel de mise à jour du compte ou de ses réglages n’est fait. En Connect,
+la condition existante de versements manuels reste appliquée.
+
+### Webhooks, rapprochement et comptabilité Direct
+
+Les événements Direct n’ont généralement pas `event.account` : cette absence
+est autorisée uniquement pour une demande figée STRIPE_DIRECT. Une valeur de
+compte fournie mais différente est refusée. Le rapprochement relit le compte propre,
+vérifie son id contre le compte approuvé, puis récupère le payout sans contexte
+Connect. Pour STRIPE_CONNECT, event.account et Stripe-Account restent obligatoires.
+Signature, mode, montant 50, devise eur, banque, métadonnées et référence sont
+toujours contrôlés ; `payouts.create()` ne suffit jamais à produire SUCCEEDED.
+
+Le mouvement Direct est étiqueté `internal_transfer` : sortie du solde Stripe
+vers la banque de GINOT-IMMO SAS, pas revenu, commission ou paiement d’une dette
+propriétaire. Les frais réels et retours sont rapprochés séparément. La référence
+de politique comptable approuvée reste requise ; aucun numéro de compte ni
+traitement TVA n’est inventé et aucune réservation/facture artificielle n’est créée.
+
+### Activation réelle après déploiement — sans exécution automatique
+
+1. Déployer l’image approuvée et laisser appliquer la nouvelle migration
+   `047_payout_verification_direct.sql`. Ne pas modifier 046 ni les anciens droits.
+2. Conserver ENABLE_PAYOUTS=false. Vérifier la propagation des cinq variables
+   dédiées par les commandes manuelles de conservation de politique plus bas.
+   Le Compose commun couvre Local/Staging ; l’override Production et le wrapper
+   de release conservent les mêmes variables ; le workflow CI les désactive.
+3. Conserver ENABLE_PAYOUT_TEST=false pendant le rattachement. Enregistrer le
+   mode Direct via le bouton avec le compte principal identifié et la banque
+   professionnelle réellement vérifiée (terminaison 2836 attendue, à contrôler).
+4. Utiliser « Vérifier auprès de Stripe ». En cas de refus, résoudre les conditions
+   affichées avec Stripe sans modifier artificiellement les données ni contourner les contrôles.
+5. Faire confirmer par les responsables la provenance de fonds propres non dus
+   à des tiers, le plafond total et les frais du circuit. L’API ne fournit pas ici
+   de devis de frais garanti ; la réserve approuvée reste nécessaire et les frais
+   réellement constatés sont rapprochés après le versement.
+6. Activer volontairement ENABLE_PAYOUT_TEST et OWN_FUNDS_APPROVED, un budget
+   suffisant et les responsables UUID dans le fichier de politique persistant,
+   selon les commandes VPS déjà décrites. Recharger uniquement l’image approuvée.
+7. Se reconnecter, vérifier banque masquée, montant et libellé puis confirmer
+   manuellement le virement. Stripe peut refuser 0,50 EUR selon le compte/circuit :
+   le montant n’est jamais augmenté automatiquement. Le libellé affiché par la
+   banque n’est pas garanti même lorsqu’il est accepté comme demandé par Stripe.
+8. Attendre la confirmation du prestataire, puis rapprocher le relevé bancaire.
+   Tout succès conserve le verrou, même en cas de changement ultérieur de banque ou de mode.
+
+Les commandes VPS existantes restent la procédure d’activation des flags. Aucun
+appel POST de paiement n’est exécuté par une migration, un build ou une release.
+Si une ancienne demande Connect est en PRECHECK_FAILED sans aucun appel financier,
+un responsable peut approuver la nouvelle portée Direct par la route de reprise
+exceptionnelle ; l’ancienne portée et la clé sont auditées. Une demande incertaine,
+déjà soumise ou réussie ne peut pas être renouvelée ou réinitialisée.
 
 ## Environnements et activation
 
@@ -66,8 +174,9 @@ Procédure d’activation Production (à effectuer séparément, **pas pendant l
 1. Valider le circuit, les fonds propres, les frais, le compte financier source et
    la politique comptable avec les responsables GINOT-IMMO SAS. Aucune imputation
    comptable ni aucun traitement TVA n’est inventé par le logiciel.
-2. Faire vérifier le compte et la banque par Stripe, choisir un circuit EUR et
-   configurer les versements manuels dans Stripe. Ne pas utiliser une banque en
+2. Faire vérifier le compte et la banque par Stripe, choisir un circuit EUR et,
+   en Connect uniquement, vérifier la configuration manuelle existante. Ne pas modifier
+   automatiquement la fréquence du compte principal. Ne pas utiliser une banque en
    statut `new`, `validated`, `verification_failed` ou `errored` : seul `verified` est accepté.
 3. Désigner les responsables via `PAYOUT_TEST_APPROVER_IDS` dans le gestionnaire
    de configuration sécurisé. Une simple auto-déclaration de rôle ne suffit pas.
@@ -92,7 +201,7 @@ Procédure d’activation Production (à effectuer séparément, **pas pendant l
 
 ## Données et verrou définitif
 
-Migration additive : `046_payout_verification.sql`, aucune migration historique modifiée.
+Migrations additives : `046_payout_verification.sql` puis `047_payout_verification_direct.sql`, aucune migration historique modifiée.
 
 - `payout_verification_permissions` : bénéficiaire, banque, compte connecté/externe,
   approbateur, environnement, références de financement et comptabilité.
@@ -164,6 +273,7 @@ sont limitées à 8 requêtes/15 minutes par utilisateur. Les montants libres, b
 et champs inattendus sont refusés sur les demandes de virement.
 
 - GET `/api/admin/payout-verification` : compte masqué, droit et état courant.
+- GET `/api/admin/payout-verification/principal-account` : compte propre et destinations masquées lisibles, approbateurs seulement, sans choix automatique.
 - POST `/api/admin/payout-verification/check` : vérification Stripe, sans mouvement.
 - POST `/api/admin/payout-verification` : demande fixe, corps `{}`, session récente.
 - POST `/api/admin/payout-verification/simulate` : `{outcome: success|failure|uncertain}` hors production.
@@ -207,17 +317,20 @@ explicite, absence de rattachement Stripe, virement désactivé et test déjà e
 Le contrôle de lecture personnel ne renvoie plus « Superhôte autorisé requis »
 pour un administrateur actif et vérifié.
 
-Le module ne gère pas l’onboarding d’un nouveau compte Connect. Il faut configurer
-le compte existant via Stripe avant toute activation réelle. Les tests emploient
+Le module ne gère pas l’onboarding d’un nouveau compte Connect. Selon le mode,
+configurer la banque du compte principal ou le compte connecté existant via Stripe
+avant toute activation réelle. Les tests emploient
 des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 
 ## Fichiers concernés
 
 - [Migration additive](../server/migrations/046_payout_verification.sql)
+- [Migration des modes Direct et Connect](../server/migrations/047_payout_verification_direct.sql)
 - [Configuration serveur dédiée](../server/payout-verification-config.js)
 - [Adaptateur Stripe](../server/payout-verification-provider.js)
 - [Service, états et routes](../server/payout-verification.js)
 - [Tests isolés](../server/payout-verification.test.js)
+- [Tests Direct, SDK installé et webhooks principaux](../server/payout-verification-direct.test.js)
 - [Politique d’autorisation commune](../server/payout-verification-access.js)
 - [Tests de la politique](../server/payout-verification-access.test.js)
 - [Enregistrement des routes et webhook](../server/index.js)
@@ -233,7 +346,7 @@ des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 ## Validation de développement
 
 - Node.js 24.24.0 et PostgreSQL 17.12 dans les conteneurs isolés.
-- Suite Node.js après correction du rôle de référence : 64 tests, zéro échec et zéro test ignoré.
+- Suite Node.js avec Direct et Connect : 67 tests, zéro échec et zéro test ignoré.
 - Outil de conservation VPS : 10 tests Python standard, sans accès VPS ni appel financier.
 - Cas ajoutés : accès du profil Superhôte via admin uniquement, refus de l’ancienne valeur superhost et des autres profils ou comptes inactifs/non vérifiés,
   permissions bancaires séparées, supervision réservée, approbateur admin, isolation et conservation du rôle admin.
@@ -242,6 +355,10 @@ des mocks et PostgreSQL isolé, jamais les bases métier ni les clés live.
 - Vérification navigateur sur une base UI dédiée : banque masquée, confirmation
   explicitement simulée, réussite, verrou après actualisation et affichage mobile
   de 390 px sans débordement. Zéro écriture financière créée par la simulation.
+- Parcours Direct validé sur Staging isolé avec Stripe mocké : rattachement au compte
+  principal, choix explicite de la destination 2836, revue du RIB et vérification ;
+  aucun payout exécuté depuis le navigateur, aucun Transfer et aucune écriture financière.
+  Le serveur Staging distant et le compte Stripe réel n’ont pas été modifiés ou validés par cet essai.
 - Aucun virement réel, aucune modification Staging/Production, aucun commit/push.
 
 La compatibilité du compte Stripe réel (montant minimum, droits sur les versements
