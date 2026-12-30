@@ -751,9 +751,8 @@ function App() {
     setManageListingsOpen(true)
   }
 
-  const isSuperhost = profile?.role === 'superhost'
-    || profile?.role === 'admin'
-    || profile?.email.trim().toLowerCase() === 'foyal.toloman@gmail.com'
+  // Superhôte is a functional label, not a second technical role or email grant.
+  const isSuperhost = profile?.role === 'admin'
   const canManageListings = isSuperhost || profile?.role === 'host'
   const canUseCalendars = isSuperhost || hasHostCalendar
   useEffect(() => {

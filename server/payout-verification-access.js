@@ -1,8 +1,9 @@
-import { isPrivilegedUser } from './config.js'
+import { isSuperhostUser } from './config.js'
 
-// Reuse StayCraft's persisted admin/superhost policy. JWT claims never grant roles.
+// Superhôte is the functional profile for persisted technical role admin only.
+// Neither legacy role names, email addresses nor JWT claims grant this profile.
 export function payoutVerificationAccess(user,config) {
-  const canViewOwn=isPrivilegedUser(user)
+  const canViewOwn=isSuperhostUser(user)
   const designated=canViewOwn&&config.approvers.includes(user.id)
   return {
     canViewOwn,

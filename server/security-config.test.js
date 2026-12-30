@@ -38,6 +38,14 @@ test('ordinary, inactive, or unverified accounts are refused', () => {
   assert.equal(config.isPrivilegedUser({ role: 'admin', is_active: true, email_verified_at: null }), false)
 })
 
+test('functional Superhôte maps exclusively to active verified technical admin',()=>{
+  assert.equal(config.superhostRole,'admin')
+  assert.equal(config.isSuperhostUser({role:'admin',is_active:true,email_verified_at:new Date()}),true)
+  for(const role of ['superhost','host','user'])assert.equal(config.isSuperhostUser({role,is_active:true,email_verified_at:new Date()}),false)
+  assert.equal(config.isSuperhostUser({role:'admin',is_active:false,email_verified_at:new Date()}),false)
+  assert.equal(config.isSuperhostUser({role:'admin',is_active:true,email_verified_at:null}),false)
+})
+
 test('staging rejects live Stripe events', () => {
   assert.equal(config.isStripeEventAllowed({ livemode: false }), false)
   assert.equal(config.isStripeEventAllowed({ livemode: true }), false)

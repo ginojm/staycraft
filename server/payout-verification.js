@@ -5,6 +5,7 @@ import { pool } from './db.js'
 import { payoutVerificationConfig, verificationExecutionAllowed } from './payout-verification-config.js'
 import { stripeVerificationProvider } from './payout-verification-provider.js'
 import { isAuthorizedPayoutBeneficiary, payoutVerificationAccess, payoutVerificationUser } from './payout-verification-access.js'
+import { superhostRole } from './config.js'
 
 const uuid=z.string().uuid()
 const problem=(code,message,status=409)=>Object.assign(new Error(message),{code,status})
@@ -21,14 +22,14 @@ export function createPayoutVerificationService({db=pool,config=payoutVerificati
   }
   async function start(userId,{simulation=false,outcome='success',authIssuedAt,retry=false,approvedBy=null}={}) {
     if(simulation&&config.environment==='production')throw problem('SIMULATION_FORBIDDEN','La simulation est interdite sur la base de production.',403)
-    if(!simulation&&!verificationExecutionAllowed(config))throw problem('EXECUTION_DISABLED','Le virement de vérification est désactivé : contrôlez les autorisations globales, le mode Stripe, les fonds propres et le plafond.',503)
+    if(!simulation&&!verificationExecutionAllowed(config))throw problem('EXECUTION_DISABLED','Le virement de vérification est désactivé : contrôlez son autorisation dédiée, les paiements Stripe, le mode Stripe, les fonds propres, les approbateurs et le plafond.',503)
     if(!simulation&&(!Number.isFinite(authIssuedAt)||Date.now()/1000-authIssuedAt>300||authIssuedAt>Date.now()/1000+30))throw problem('RECENT_AUTH_REQUIRED','Reconnectez-vous avant cette opération financière (session de moins de 5 minutes requise).',401)
     const client=await db.connect();let test,permission,bank
     try {
       await client.query('BEGIN')
       await client.query("SELECT pg_advisory_xact_lock(hashtext('payout-verification-budget'))")
       const owner=(await client.query('SELECT id,role,is_active,email_verified_at FROM users WHERE id=$1 FOR KEY SHARE',[userId])).rows[0]
-      if(!payoutVerificationAccess(owner,config).canViewOwn)throw problem('FORBIDDEN','Compte administrateur ou superhôte actif et vérifié requis.',403)
+      if(!payoutVerificationAccess(owner,config).canViewOwn)throw problem('FORBIDDEN','Profil Superhôte actif et vérifié requis.',403)
       const reviewer=retry?await payoutVerificationUser(client,approvedBy):null
       if(retry&&!payoutVerificationAccess(reviewer,config).canAuthorizeRetry)throw problem('FORBIDDEN','Autorisation administrative explicite requise.',403)
       const previous=(await client.query('SELECT * FROM payout_verification_tests WHERE superhost_id=$1 AND environment=$2 FOR UPDATE',[userId,config.environment])).rows[0]
@@ -113,7 +114,7 @@ export function createPayoutVerificationService({db=pool,config=payoutVerificati
         await client.query('UPDATE payout_verification_tests SET notification_id=$2 WHERE id=$1',[test.id,notification.id])
       }
       if(next==='REVERSED'&&current.status!=='REVERSED') {
-        await client.query("INSERT INTO notifications (user_id,kind,payload) SELECT id,'payout_verification_alert',$1 FROM users WHERE role IN ('admin','superhost') AND is_active AND email_verified_at IS NOT NULL AND id::text=ANY($2::text[])",[JSON.stringify({title:'Virement de vérification retourné',testId:test.id,message:'Rapprochement bancaire requis. Le droit au test reste verrouillé.'}),config.approvers])
+        await client.query("INSERT INTO notifications (user_id,kind,payload) SELECT id,'payout_verification_alert',$1 FROM users WHERE role=$3 AND is_active AND email_verified_at IS NOT NULL AND id::text=ANY($2::text[])",[JSON.stringify({title:'Virement de vérification retourné',testId:test.id,message:'Rapprochement bancaire requis. Le droit au test reste verrouillé.'}),config.approvers,superhostRole])
         if(test.provider==='stripe')await client.query(`INSERT INTO financial_transactions (kind,amount_cents,status,idempotency_key,metadata) VALUES ('adjustment',50,'posted',$1,$2) ON CONFLICT DO NOTHING`,[`payout-verification-return:${test.id}`,JSON.stringify({category:'Retour de vérification bancaire',testId:test.id,providerReference:payout.id,accountingPolicyReference:test.accounting_policy_reference})])
       }
       await audit(client,test.id,null,'provider_status',{status:next})
@@ -158,7 +159,7 @@ export function registerPayoutVerification(app,auth,admin,route,{getStripe,notif
   const guard=async(req,res,next)=>{
     req.payoutUser=await payoutVerificationUser(pool,req.userId)
     req.payoutAccess=payoutVerificationAccess(req.payoutUser,config)
-    if(!req.payoutAccess.canViewOwn)return res.status(403).json({error:'Compte administrateur ou superhôte actif et vérifié requis.'})
+    if(!req.payoutAccess.canViewOwn)return res.status(403).json({error:'Profil Superhôte actif et vérifié requis.'})
     next()
   }
   const administrative=capability=>(req,res,next)=>req.payoutAccess[capability]?next():res.status(403).json({error:'Cette opération est réservée aux administrateurs ou responsables explicitement habilités.',code:'PAYOUT_ADMIN_FORBIDDEN'})
@@ -174,7 +175,7 @@ export function registerPayoutVerification(app,auth,admin,route,{getStripe,notif
     if(!bank)reasons.push('Compte bancaire manquant : renseignez votre propre compte dans Mon compte → Paiements et versements.')
     if(!authorized)reasons.push('Vous ne disposez pas d’une autorisation bancaire explicite valide pour ce compte bénéficiaire.')
     if(!permission?.provider_account_id||!permission?.provider_bank_id)reasons.push('Aucun compte Stripe et compte bancaire externe ne sont rattachés.')
-    if(!verificationExecutionAllowed(config))reasons.push('Le virement de test est désactivé : les protections globales et la politique de financement doivent être autorisées.')
+    if(!verificationExecutionAllowed(config))reasons.push('Le virement de test est désactivé : son autorisation dédiée, les paiements Stripe et la politique de financement doivent être validés. ENABLE_PAYOUTS reste réservé aux versements ordinaires.')
     res.json({currentUserId:req.userId,canApprove:req.payoutAccess.canApprove,canSupervise:req.payoutAccess.canSupervise,canAuthorizeRetry:req.payoutAccess.canAuthorizeRetry,bank,providerAccount:permission?{id:permission.provider_account_id,authorized,updatedAt:permission.approved_at}:null,test:safeTest(test),bankChanged:!!test&&test.bank_account_id!==bank?.id,environment:config.environment,canExecute:verificationExecutionAllowed(config)&&authorized&&!test,canSimulate:config.environment!=='production'&&!test,amountCents:50,currency:'EUR',descriptor:'FOYALSTAYS.FR',eligibility:reasons[0]||'Contrôles du prestataire requis avant exécution',eligibilityReasons:reasons})
   }))
   app.post('/api/admin/payout-verification',auth,admin,route(guard),limited,wrap(async(req,res)=>{z.object({}).strict().parse(req.body);res.status(201).json({test:await service.start(req.userId,{authIssuedAt:req.authIssuedAt})})}))
@@ -203,7 +204,7 @@ export function registerPayoutVerification(app,auth,admin,route,{getStripe,notif
     const target=uuid.parse(req.params.userId)
     const input=z.object({bankAccountId:uuid,providerAccountId:z.string().regex(/^acct_[A-Za-z0-9]+$/),providerBankId:z.string().regex(/^ba_[A-Za-z0-9]+$/),fundingAccount:z.string().trim().min(1).max(160),accountingPolicyReference:z.string().trim().min(1).max(160),enabled:z.boolean()}).strict().parse(req.body)
     const targetUser=await payoutVerificationUser(pool,target)
-    if(!payoutVerificationAccess(targetUser,config).canViewOwn)throw problem('FORBIDDEN','Le bénéficiaire doit être administrateur ou superhôte, actif et vérifié.',403)
+    if(!payoutVerificationAccess(targetUser,config).canViewOwn)throw problem('FORBIDDEN','Le bénéficiaire doit avoir un profil Superhôte actif et vérifié.',403)
     const bank=(await pool.query("SELECT b.* FROM account_payout_methods b WHERE b.id=$1 AND b.user_id=$2 AND b.status='active'",[input.bankAccountId,target])).rows[0]
     if(!bank)throw problem('BANK_MISSING','Compte bancaire bénéficiaire introuvable.')
     const permission={provider_account_id:input.providerAccountId,provider_bank_id:input.providerBankId}

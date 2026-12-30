@@ -1,0 +1,10 @@
+# Applied last by the release wrapper. No operation is triggered by this file.
+services:
+  app:
+    environment:
+      ENABLE_PAYOUTS: "false"
+      ENABLE_PAYOUT_TEST: ${ENABLE_PAYOUT_TEST:-false}
+      PAYOUT_TEST_OWN_FUNDS_APPROVED: ${PAYOUT_TEST_OWN_FUNDS_APPROVED:-false}
+      PAYOUT_TEST_BUDGET_CENTS: ${PAYOUT_TEST_BUDGET_CENTS:-0}
+      PAYOUT_TEST_MAX_FEE_CENTS: ${PAYOUT_TEST_MAX_FEE_CENTS:-0}
+      PAYOUT_TEST_APPROVER_IDS: ${PAYOUT_TEST_APPROVER_IDS:-}

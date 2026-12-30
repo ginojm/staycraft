@@ -5,20 +5,20 @@ import { payoutVerificationAccess,isAuthorizedPayoutBeneficiary } from './payout
 const config={environment:'staging',approvers:['reviewer']}
 const account=(role,id='beneficiary')=>({id,role,is_active:true,email_verified_at:'2026-01-01'})
 
-test('payout personal access follows active verified admin/superhost hierarchy without implicit approval',()=>{
-  for(const role of ['admin','superhost']) {
+test('payout personal access follows active verified technical admin profile without implicit approval',()=>{
+  for(const role of ['admin']) {
     const rights=payoutVerificationAccess(account(role),config)
     assert.equal(rights.canViewOwn,true)
     assert.equal(rights.canApprove,false)
     assert.equal(rights.canAuthorizeRetry,false)
   }
-  for(const user of [null,account('host'),account('user'),{...account('admin'),is_active:false},{...account('superhost'),email_verified_at:null},{...account('admin'),email_verified_at:null}])assert.equal(payoutVerificationAccess(user,config).canViewOwn,false)
+  for(const user of [null,account('superhost'),account('host'),account('user'),{...account('admin'),is_active:false},{...account('admin'),email_verified_at:null},{...account('admin'),email_verified_at:null}])assert.equal(payoutVerificationAccess(user,config).canViewOwn,false)
 })
 
 test('payout administrative rights require an explicitly designated privileged responsible',()=>{
   assert.equal(payoutVerificationAccess(account('admin'),config).canSupervise,false)
   assert.equal(payoutVerificationAccess(account('superhost'),config).canSupervise,false)
-  for(const role of ['admin','superhost']) {
+  for(const role of ['admin']) {
     const rights=payoutVerificationAccess(account(role,'reviewer'),config)
     assert.equal(rights.canSupervise,true);assert.equal(rights.canApprove,true);assert.equal(rights.canAuthorizeRetry,true)
   }
