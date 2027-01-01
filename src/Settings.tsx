@@ -7,6 +7,7 @@ import { ArrowRight, Database, Home, RefreshCw, Users } from 'lucide-react'
 import { apiRequest } from './api'
 import ScheduledMessages from './ScheduledMessages'
 import Payouts from './Payouts'
+import FinancialManagement from './FinancialManagement'
 import { photoUrl, type Stay } from './data'
 import PricingSettings from './PricingSettings'
 import TaxRules from './TaxRules'
@@ -29,7 +30,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
   const [listings, setListings] = useState<ManagedStay[]>([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [page, setPage] = useState<'messages' | 'payouts' | 'payout-verification' | 'pricing' | 'tax' | 'billing' | 'admin' | 'listings'>('messages')
+  const [page, setPage] = useState<'messages' | 'finance' | 'payouts' | 'payout-verification' | 'pricing' | 'tax' | 'billing' | 'admin' | 'listings'>('messages')
   const [taxRules, setTaxRules] = useState<Array<{ id: string; commune?: string; amount_cents_per_person_night?: number | null; percent_bps?: number | null; valid_from: string; valid_to?: string | null; status: string; source_url?: string | null }>>([])
 
   const load = async () => {
@@ -60,6 +61,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
         <ul className="settings-navigation-list">
           <li><button aria-current={page === 'messages' ? 'page' : undefined} onClick={() => setPage('messages')}>Messages programmés</button></li>
           <li><button aria-current={page === 'payouts' ? 'page' : undefined} onClick={() => setPage('payouts')}>Versements</button></li>
+          <li><button aria-current={page === 'finance' ? 'page' : undefined} onClick={() => setPage('finance')}>Gestion financière</button></li>
           <li><button aria-current={page === 'payout-verification' ? 'page' : undefined} onClick={() => setPage('payout-verification')}>Configuration des virements</button></li>
           <li><button aria-current={page === 'pricing' ? 'page' : undefined} onClick={() => setPage('pricing')}>Tarification</button></li>
           <li><button aria-current={page === 'tax' ? 'page' : undefined} onClick={() => setPage('tax')}>Fiscalité touristique</button></li>
@@ -71,6 +73,7 @@ export default function Settings({ token, onClose, onManageListings }: { token: 
       <div className="settings-page-content">
       {page === 'messages' && <ScheduledMessages token={token} />}
       {page === 'payouts' && <Payouts token={token} />}
+      {page === 'finance' && <FinancialManagement token={token} />}
       {page === 'payout-verification' && <PayoutVerification token={token} />}
       {page === 'pricing' && <PricingSettings token={token} />}
       {page === 'tax' && <TaxRules token={token} rules={taxRules} onSaved={load} />}

@@ -22,7 +22,7 @@ test('installed Stripe 23 SDK supports own-account GET and direct payout endpoin
   stripe.payouts._makeRequest=(method,path,data,options)=>{observed={method,path,data,options};return Promise.resolve({id:'po_mock'})}
   await stripeVerificationProvider(stripe,config).payout({...permission,id:'test',idempotency_key:'persistent'})
   assert.equal(observed.method,'POST');assert.equal(observed.path,'/v1/payouts')
-  assert.equal(observed.data.destination,'ba_direct');assert.equal(observed.data.amount,50)
+  assert.equal(observed.data.destination,'ba_direct');assert.equal(observed.data.amount,100)
   assert.equal(observed.data.currency,'eur');assert.equal(observed.data.method,'standard');assert.equal(observed.data.statement_descriptor,'FOYALSTAYS.FR')
   assert.ok(!('stripeAccount' in observed.options))
 })
@@ -51,7 +51,7 @@ test('Stripe Direct end-to-end: explicit approval, no Transfer, signed principal
     await administrator.query(`CREATE DATABASE "${name}"`)
     const url=new URL(process.env.TEST_DATABASE_URL);url.pathname=`/${name}`
     const approver=randomUUID(),beneficiary=randomUUID()
-    const env={...process.env,DATABASE_URL:url.href,APP_ENV:'staging',STRIPE_MODE:'test',ENABLE_STRIPE_PAYMENTS:'true',ENABLE_PAYOUTS:'false',ENABLE_PAYOUT_TEST:'true',PAYOUT_TEST_OWN_FUNDS_APPROVED:'true',PAYOUT_TEST_BUDGET_CENTS:'50',PAYOUT_TEST_MAX_FEE_CENTS:'0',PAYOUT_TEST_APPROVER_IDS:approver,STRIPE_SECRET_KEY:'sk_test_mock_only',STRIPE_PUBLISHABLE_KEY:'pk_test_mock_only',STRIPE_WEBHOOK_SECRET:'whsec_direct_mock_only',JWT_SECRET:'direct_isolated_jwt_secret_12345678901234567890',NODE_ENV:'test',STAYCRAFT_TEST_NO_LISTEN:'1',ENABLE_CALENDAR_SYNC:'false',ENABLE_SCHEDULED_MESSAGES:'false'}
+    const env={...process.env,DATABASE_URL:url.href,APP_ENV:'staging',STRIPE_MODE:'test',ENABLE_STRIPE_PAYMENTS:'true',ENABLE_PAYOUTS:'false',ENABLE_PAYOUT_TEST:'true',PAYOUT_TEST_OWN_FUNDS_APPROVED:'true',PAYOUT_TEST_BUDGET_CENTS:'100',PAYOUT_TEST_MAX_FEE_CENTS:'0',PAYOUT_TEST_APPROVER_IDS:approver,STRIPE_SECRET_KEY:'sk_test_mock_only',STRIPE_PUBLISHABLE_KEY:'pk_test_mock_only',STRIPE_WEBHOOK_SECRET:'whsec_direct_mock_only',JWT_SECRET:'direct_isolated_jwt_secret_12345678901234567890',NODE_ENV:'test',STAYCRAFT_TEST_NO_LISTEN:'1',ENABLE_CALENDAR_SYNC:'false',ENABLE_SCHEDULED_MESSAGES:'false'}
     const migration=spawnSync(process.execPath,['server/migrate.js'],{env,encoding:'utf8'});assert.equal(migration.status,0,migration.stderr)
     Object.assign(process.env,env);db=(await import('./db.js')).pool
     for(const id of [approver,beneficiary])await db.query("INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,'Isolated direct admin',$2,'admin',true,now())",[id,`${id}@example.invalid`])
@@ -62,7 +62,7 @@ test('Stripe Direct end-to-end: explicit approval, no Transfer, signed principal
     const mock={accounts:{retrieve:async id=>{assert.equal(id,null);return {...account(),id:principalId}},retrieveExternalAccount:async()=>{throw new Error('No external fallback expected')}},
       balance:{retrieve:async()=>({livemode:false,available:[{currency:'eur',amount:1000}]})},
       balanceSettings:{retrieve:async()=>{settings++;throw new Error('No direct schedule changes')}},transfers:{create:async()=>{transfers++;throw new Error('No direct Transfer')}},
-      payouts:{create:async(data,options)=>{payoutCalls++;assert.ok(!options.stripeAccount);assert.equal(data.amount,50);assert.equal(data.destination,'ba_direct');currentPayout={...data,id:'po_direct_test',status:'pending',livemode:false,balance_transaction:{fee:0}};return currentPayout},retrieve:async(_id,_params,options)=>{assert.ok(!options.stripeAccount);return currentPayout},list:async function*(){yield currentPayout}},
+      payouts:{create:async(data,options)=>{payoutCalls++;assert.ok(!options.stripeAccount);assert.equal(data.amount,100);assert.equal(data.destination,'ba_direct');currentPayout={...data,id:'po_direct_test',status:'pending',livemode:false,balance_transaction:{fee:0}};return currentPayout},retrieve:async(_id,_params,options)=>{assert.ok(!options.stripeAccount);return currentPayout},list:async function*(){yield currentPayout}},
       webhooks:signatureClient.webhooks}
     const server=await import('./index.js');stop=server.stopBackgroundTasksForTests;server.setStripeClientForTests(mock);server.setPayoutVerificationNotifierForTests(async()=>true)
     api=server.app.listen(0,'127.0.0.1');await new Promise(resolve=>api.once('listening',resolve))
@@ -72,7 +72,7 @@ test('Stripe Direct end-to-end: explicit approval, no Transfer, signed principal
     assert.equal((await request('/principal-account')).status,403)
     const info=await (await request('/principal-account','GET',null,approver)).json()
     assert.equal(info.id,'acct_principal');assert.equal(info.banks[0].last4,'2836');assert.ok(!JSON.stringify(info).includes('fp_test_only'))
-    assert.equal((await request('','POST',{})).status,403)
+    assert.equal((await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0})).status,403)
     const approval={payoutMode:'STRIPE_DIRECT',bankAccountId:localBank,providerAccountId:'acct_principal',providerBankId:'ba_direct',bankReviewReference:'TEST_ONLY_DASHBOARD_REVIEW',bankReviewConfirmed:true,fundingAccount:'OWN_FUNDS_TEST_ONLY',accountingPolicyReference:'INTERNAL_MOVEMENT_APPROVED_TEST_ONLY',enabled:true}
     assert.equal((await request(`/permissions/${beneficiary}`,'PUT',{...approval,bankReviewConfirmed:false},approver)).status,409)
     assert.equal((await request(`/permissions/${beneficiary}`,'PUT',{...approval,providerAccountId:'acct_other'},approver)).status,409)
@@ -80,8 +80,8 @@ test('Stripe Direct end-to-end: explicit approval, no Transfer, signed principal
     assert.equal((await fetch(`${base}/api/admin/payout-verification/permissions/${beneficiary}`,{method:'PUT',headers:{'content-type':'application/json',authorization:`Bearer ${oldToken}`},body:JSON.stringify(approval)})).status,401)
     assert.equal((await request(`/permissions/${beneficiary}`,'PUT',approval,approver)).status,200)
     const linked=await (await request('')).json()
-    assert.equal(linked.providerAccount.mode,'STRIPE_DIRECT');assert.equal(linked.providerAccount.status,'Vérifié')
-    const concurrent=await Promise.all([request('','POST',{}),request('','POST',{})])
+    assert.equal(linked.providerAccount.mode,'STRIPE_DIRECT');assert.equal(linked.providerAccount.status,'Rattaché')
+    const concurrent=await Promise.all([request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0}),request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0})])
     assert.deepEqual(concurrent.map(response=>response.status).sort(),[201,409])
     assert.equal(payoutCalls,1);assert.equal(transfers,0);assert.equal(settings,0)
     const pending=await (await request('')).json();assert.equal(pending.test.status,'PENDING');assert.equal(pending.test.payout_mode,'STRIPE_DIRECT')
@@ -94,15 +94,20 @@ test('Stripe Direct end-to-end: explicit approval, no Transfer, signed principal
     principalId='acct_wrong';assert.equal((await send(paid)).status,409);principalId='acct_principal'
     assert.equal((await send(paid)).status,200);assert.equal((await send(paid)).status,200)
     const success=await (await request('')).json();assert.equal(success.test.status,'SUCCEEDED');assert.ok(success.test.success_locked_at)
+    assert.equal(success.bankVerified,false)
+    const receipt=await request('/confirm-receipt','POST',{received:true,receivedOn:new Date().toISOString().slice(0,10)})
+    assert.equal(receipt.status,200)
+    assert.equal((await (await request('')).json()).bankVerified,true)
     const test=(await db.query('SELECT * FROM payout_verification_tests WHERE id=$1',[success.test.id])).rows[0]
     assert.equal(test.provider_transfer_id,null)
     const entry=(await db.query('SELECT * FROM financial_transactions')).rows
     assert.equal(entry.length,1);assert.equal(entry[0].kind,'adjustment');assert.equal(entry[0].metadata.movementType,'internal_transfer');assert.equal(entry[0].reservation_id,null)
-    assert.equal((await request('','POST',{})).status,409)
+    assert.equal((await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0})).status,409)
     await assert.rejects(db.query("UPDATE payout_verification_tests SET payout_mode='STRIPE_CONNECT' WHERE id=$1",[test.id]))
     currentPayout={...currentPayout,status:'failed'};assert.equal((await send({...paid,id:'evt_direct_returned',type:'payout.failed',data:{object:currentPayout}})).status,200)
-    assert.equal((await (await request('')).json()).test.status,'REVERSED')
-    assert.equal((await request('','POST',{})).status,409)
+    const returned=await (await request('')).json()
+    assert.equal(returned.test.status,'REVERSED');assert.equal(returned.bankVerified,false)
+    assert.equal((await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0})).status,409)
     assert.equal(payoutCalls,1);assert.equal(transfers,0)
   }finally{if(api)await new Promise(resolve=>api.close(resolve));if(stop)await stop();if(db)await db.end();await administrator.query(`DROP DATABASE IF EXISTS "${name}"`);await administrator.end()}
 })

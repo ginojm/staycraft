@@ -114,7 +114,7 @@ test('legal entity current API: initial setup, authorization, revisions and invo
     assert.equal((await readLease()).banking_validation_status,'rejected')
     assert.equal((await leaseRequest(`/leases/${lease.id}`,'PATCH',{ownerPayoutsEnabled:true})).status,409)
     const statementId=randomUUID()
-    const invoiceId=randomUUID()
+    let invoiceId=randomUUID()
     await pool.query(`INSERT INTO billing_invoices (id,invoice_number,invoice_type,status,issuer_snapshot,customer_snapshot) VALUES ($1,'DELETE-TEST','final','draft','{}','{}')`,[invoiceId])
     for(const id of [userId,hostId,inactiveId]) assert.equal((await leaseRequest(`/invoices/${invoiceId}`,'DELETE',null,id)).status,403)
     assert.equal((await leaseRequest('/invoices/invalid','DELETE')).status,400)
@@ -122,7 +122,11 @@ test('legal entity current API: initial setup, authorization, revisions and invo
     const seqBeforeDelete=(await pool.query('SELECT * FROM billing_invoice_sequences')).rows
     await pool.query("UPDATE billing_invoices SET status='issued',issued_at=now() WHERE id=$1",[invoiceId])
     assert.equal((await leaseRequest(`/invoices/${invoiceId}`,'DELETE')).status,409)
-    await pool.query("UPDATE billing_invoices SET status='draft',issued_at=NULL WHERE id=$1",[invoiceId])
+    await assert.rejects(pool.query("UPDATE billing_invoices SET status='draft',issued_at=NULL WHERE id=$1",[invoiceId]),/immutable/)
+    // Issued history cannot be converted back to a draft. Use a distinct draft
+    // to exercise the existing draft-only deletion contract.
+    invoiceId=randomUUID()
+    await pool.query(`INSERT INTO billing_invoices (id,invoice_number,invoice_type,status,issuer_snapshot,customer_snapshot) VALUES ($1,'DELETE-DRAFT-TEST','final','draft','{}','{}')`,[invoiceId])
     assert.equal((await leaseRequest(`/invoices/${invoiceId}`,'DELETE')).status,200)
     assert.equal((await leaseRequest(`/invoices/${invoiceId}`,'DELETE')).status,404)
     assert.deepEqual((await pool.query('SELECT * FROM billing_invoice_sequences')).rows,seqBeforeDelete)

@@ -27,9 +27,9 @@ const transporter = smtpHost
     })
   : null
 
-export async function sendPayoutVerificationNotice({to,simulated=false}) {
+export async function sendPayoutVerificationNotice({to,simulated=false,amountCents=100}) {
   if(!transporter)return false
-  await transporter.sendMail({from:mailFrom,to,subject:`${simulated?'SIMULATION — ':''}Confirmation de votre virement de vérification`,text:`${simulated?'Simulation uniquement, aucun fonds déplacé.\n\n':''}Votre virement de vérification de 0,50 € a été déclaré effectué par notre prestataire de paiement.\n\nLibellé demandé : FOYALSTAYS.FR.\n\nVous pouvez désormais consulter le statut de vos virements depuis votre espace Superhôte.`})
+  await transporter.sendMail({from:mailFrom,to,subject:`${simulated?'SIMULATION — ':''}Confirmation de votre virement de vérification`,text:`${simulated?'Simulation uniquement, aucun fonds déplacé.\n\n':''}Votre virement de vérification de ${(amountCents/100).toFixed(2).replace('.',',')} € est annoncé payé par Stripe. Confirmez sa réception sur le relevé bancaire professionnel pour terminer la vérification.\n\nLibellé demandé : FOYALSTAYS.FR (affichage final selon la banque).`})
   return true
 }
 

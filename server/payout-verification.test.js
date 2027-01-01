@@ -23,28 +23,28 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const {payoutVerificationConfig,verificationExecutionAllowed}=await import('./payout-verification-config.js')
     const {stripeVerificationProvider}=await import('./payout-verification-provider.js')
     assert.equal(payoutVerificationConfig({}).enabled,false)
-    const config={environment:'production',stripeMode:'live',enabled:true,paymentsEnabled:true,ownFundsApproved:true,budgetCents:10000,maxFeeCents:0,approvers:[approver,adminApprover]}
+    const config={environment:'staging',stripeMode:'test',enabled:true,paymentsEnabled:true,ownFundsApproved:true,budgetCents:10000,maxFeeCents:0,approvers:[approver,adminApprover]}
     for(const field of ['enabled','paymentsEnabled','ownFundsApproved'])assert.equal(verificationExecutionAllowed({...config,[field]:false}),false)
     assert.equal(verificationExecutionAllowed({...config,payoutsEnabled:false}),true)
     assert.equal(verificationExecutionAllowed({...config,approvers:[]}),false)
-    assert.equal(verificationExecutionAllowed({...config,environment:'staging'}),false)
+    assert.equal(verificationExecutionAllowed({...config,environment:'production'}),false)
     assert.equal(verificationExecutionAllowed({...config,environment:'development'}),false)
     const makeUser=async(role='admin',id=randomUUID(),{active=true,verified=true}={})=>{await db.query('INSERT INTO users (id,full_name,email,role,is_active,email_verified_at) VALUES ($1,$2,$3,$4,$5,CASE WHEN $6 THEN now() ELSE NULL END)',[id,'Isolated payout user',`${id}@example.invalid`,role,active,verified]);return id}
     await makeUser('admin',approver)
     await makeUser('admin',adminApprover)
     const bank=async(user)=> (await db.query(`INSERT INTO account_payout_methods (user_id,holder_name,iban_ciphertext,bic_ciphertext,iban_last4,bic_last4,bank_country,is_default) VALUES ($1,'Test owner','test-encrypted-iban','test-encrypted-bic','6789','ABCD','FR',true) RETURNING *`,[user])).rows[0]
-    const authorize=async(user,bankRow,environment='production')=>db.query(`INSERT INTO payout_verification_permissions (superhost_id,environment,bank_account_id,provider_account_id,provider_bank_id,funding_account,accounting_policy_reference,approved_by,enabled) VALUES ($1,$2,$3,$4,'ba_isolated','TEST_ONLY_FUNDS','ISOLATED_POLICY',$5,true)`,[user,environment,bankRow.id,`acct_${user.replaceAll('-','')}`,approver])
+    const authorize=async(user,bankRow,environment='staging')=>db.query(`INSERT INTO payout_verification_permissions (superhost_id,environment,bank_account_id,provider_account_id,provider_bank_id,funding_account,accounting_policy_reference,approved_by,enabled) VALUES ($1,$2,$3,$4,'ba_isolated','TEST_ONLY_FUNDS','ISOLATED_POLICY',$5,true)`,[user,environment,bankRow.id,`acct_${user.replaceAll('-','')}`,approver])
     let transfers=0,payouts=0,notices=0,mode='normal',payoutState='pending'
     const created=new Map()
     const provider={
       async check(){if(mode==='precheck')throw new Error('test precheck')},
       async transfer(row){transfers++;if(mode==='transfer_timeout')throw new Error('timeout');return {id:`tr_${row.id}`}},
-      async payout(row){payouts++;if(mode==='amount_rejected')throw Object.assign(new Error('provider rejection'),{param:'amount'});if(mode==='descriptor_rejected')throw Object.assign(new Error('provider rejection'),{param:'statement_descriptor'});const item={id:`po_${row.id}`,amount:50,currency:'eur',status:'pending',livemode:row.environment==='production',destination:row.provider_bank_id,metadata:{payoutVerificationId:row.id},statement_descriptor:'FOYALSTAYS.FR',balance_transaction:{fee:0}};created.set(row.id,item);if(mode==='payout_timeout')throw new Error('timeout');return item},
+      async payout(row){payouts++;if(mode==='amount_rejected')throw Object.assign(new Error('provider rejection'),{param:'amount'});if(mode==='descriptor_rejected')throw Object.assign(new Error('provider rejection'),{param:'statement_descriptor'});const item={id:`po_${row.id}`,amount:100,currency:'eur',status:'pending',livemode:row.environment==='production',destination:row.provider_bank_id,metadata:{payoutVerificationId:row.id},statement_descriptor:'FOYALSTAYS.FR',balance_transaction:{fee:0}};created.set(row.id,item);if(mode==='payout_timeout')throw new Error('timeout');return item},
       async retrieve(row){return {...created.get(row.id),status:payoutState}},
       async find(row){return created.has(row.id)?{...created.get(row.id),status:payoutState}:null},
     }
     const service=createPayoutVerificationService({db,config,getProvider:()=>provider,notify:async()=>{notices++;return true}})
-    const recent={authIssuedAt:Math.floor(Date.now()/1000)}
+    const recent={authIssuedAt:Math.floor(Date.now()/1000),confirmedAmountCents:100,confirmedFeeCents:0}
     const principalAdmin=await makeUser('admin'),principalBank=await bank(principalAdmin)
     await assert.rejects(service.start(principalAdmin,recent),error=>error.code==='NOT_AUTHORIZED')
     const user=await makeUser();const b=await bank(user);await authorize(user,b)
@@ -53,22 +53,22 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     assert.equal(results.filter(result=>result.status==='fulfilled').length,1)
     assert.equal(transfers,1);assert.equal(payouts,1)
     let row=(await service.snapshot(user)).test
-    assert.equal(row.status,'PENDING');assert.equal(row.amount_cents,50);assert.equal(row.currency,'EUR');assert.equal(row.statement_descriptor,'FOYALSTAYS.FR')
+    assert.equal(row.status,'PENDING');assert.equal(row.amount_cents,100);assert.equal(row.currency,'EUR');assert.equal(row.statement_descriptor,'FOYALSTAYS.FR')
     assert.equal((await db.query('SELECT count(*)::int AS count FROM financial_transactions')).rows[0].count,0)
     payoutState='paid'
-    const event={id:'evt_paid',type:'payout.paid',account:row.provider_account_id,livemode:true,data:{object:{id:row.provider_payout_id,amount:50,currency:'eur',destination:row.provider_bank_id,metadata:{payoutVerificationId:row.id}}}}
+    const event={id:'evt_paid',type:'payout.paid',account:row.provider_account_id,livemode:false,data:{object:{id:row.provider_payout_id,amount:100,currency:'eur',destination:row.provider_bank_id,metadata:{payoutVerificationId:row.id}}}}
     assert.equal(await service.webhook(event),true);await service.webhook(event)
     row=(await service.snapshot(user)).test
     assert.equal(row.status,'SUCCEEDED');assert.ok(row.success_locked_at);assert.equal(row.reconciliation_status,'matched');assert.equal(notices,1)
     assert.equal((await db.query('SELECT count(*)::int AS count FROM financial_transactions')).rows[0].count,1)
-    assert.equal((await db.query('SELECT kind,amount_cents FROM financial_transactions')).rows[0].amount_cents,-50)
+    assert.equal((await db.query('SELECT kind,amount_cents FROM financial_transactions')).rows[0].amount_cents,-100)
     await assert.rejects(service.start(user,recent),error=>error.code==='ALREADY_REQUESTED')
     for(const sql of ["UPDATE payout_verification_tests SET success_locked_at=NULL WHERE id=$1","DELETE FROM payout_verification_tests WHERE id=$1"])await assert.rejects(db.query(sql,[row.id]))
     const restarted=createPayoutVerificationService({db,config,getProvider:()=>provider})
     await assert.rejects(restarted.start(user,recent),error=>error.code==='ALREADY_REQUESTED')
     await db.query("UPDATE account_payout_methods SET status='detached',is_default=false WHERE id=$1",[b.id]);await bank(user)
     await assert.rejects(service.start(user,recent),error=>error.code==='ALREADY_REQUESTED')
-    for(const bad of [{...event,id:'evt_bad_account',account:'acct_other'},{...event,id:'evt_bad_mode',livemode:false}])await assert.rejects(service.webhook(bad))
+    for(const bad of [{...event,id:'evt_bad_account',account:'acct_other'},{...event,id:'evt_bad_mode',livemode:true}])await assert.rejects(service.webhook(bad))
     await assert.rejects(service.applyPayout(row,{...created.get(row.id),amount:51,status:'paid'}))
     await assert.rejects(service.applyPayout(row,{...created.get(row.id),currency:'usd',status:'paid'}))
     await service.webhook({...event,id:'evt_old_pending',type:'payout.updated'})
@@ -100,11 +100,11 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     }
     mode='normal'
     await assert.rejects(disabled.start(await makeUser(),recent),error=>error.code==='EXECUTION_DISABLED')
-    const noBudget=createPayoutVerificationService({db,config:{...config,budgetCents:50},getProvider:()=>provider})
+    const noBudget=createPayoutVerificationService({db,config:{...config,budgetCents:100},getProvider:()=>provider})
     const budgetUser=await makeUser();const budgetBank=await bank(budgetUser);await authorize(budgetUser,budgetBank)
     await assert.rejects(noBudget.start(budgetUser,recent),error=>error.code==='BUDGET_EXCEEDED')
-    const reservedBeforeRace=(await db.query("SELECT count(*)::int AS count FROM payout_verification_tests WHERE environment='production' AND provider='stripe'")).rows[0].count
-    const oneRemaining=createPayoutVerificationService({db,config:{...config,budgetCents:(reservedBeforeRace+1)*50},getProvider:()=>provider})
+    const reservedBeforeRace=(await db.query("SELECT count(*)::int AS count FROM payout_verification_tests WHERE environment='staging' AND provider='stripe' AND NOT (status='FAILED' AND COALESCE(failure_code,'')='PRECHECK_FAILED' AND provider_transfer_id IS NULL AND provider_payout_id IS NULL AND success_locked_at IS NULL)")).rows[0].count
+    const oneRemaining=createPayoutVerificationService({db,config:{...config,budgetCents:(reservedBeforeRace+1)*100},getProvider:()=>provider})
     const raceUsers=[await makeUser(),await makeUser()]
     for(const id of raceUsers)await authorize(id,await bank(id))
     const transfersBeforeRace=transfers
@@ -115,28 +115,28 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const unauthorized=await makeUser();await bank(unauthorized)
     await assert.rejects(service.start(unauthorized,recent),error=>error.code==='NOT_AUTHORIZED')
     await assert.rejects(service.start(await makeUser('host'),recent),error=>error.code==='FORBIDDEN')
-    await assert.rejects(service.start(await makeUser(),{simulation:true}),error=>error.code==='SIMULATION_FORBIDDEN')
+    await assert.rejects(createPayoutVerificationService({db,config:{...config,environment:'production',stripeMode:'live'},getProvider:()=>provider}).start(await makeUser(),{simulation:true}),error=>error.code==='SIMULATION_FORBIDDEN')
     const local=createPayoutVerificationService({db,config:{...config,environment:'development',stripeMode:'disabled'},getProvider:()=>{throw new Error('Provider must never be called in local simulation')}})
     const simulated=await makeUser();await bank(simulated)
     assert.equal((await local.start(simulated,{simulation:true})).status,'SUCCEEDED')
     assert.equal((await local.snapshot(simulated)).test.provider,'simulation')
     await assert.rejects(local.start(simulated,{simulation:true}))
     // Isolated provider contract checks: no real Stripe calls.
-    const adapterMock={accounts:{retrieve:async()=>({payouts_enabled:true,capabilities:{transfers:'active'}}),retrieveExternalAccount:async()=>({object:'bank_account',status:'verified',currency:'eur',last4:'6789',country:'FR'})},balance:{retrieve:async()=>({livemode:true,available:[{currency:'eur',amount:100}]})},balanceSettings:{retrieve:async()=>({payments:{payouts:{schedule:{interval:'manual'}}}})}}
+    const adapterMock={accounts:{retrieve:async()=>({payouts_enabled:true,capabilities:{transfers:'active'}}),retrieveExternalAccount:async()=>({object:'bank_account',status:'verified',currency:'eur',last4:'6789',country:'FR'})},balance:{retrieve:async()=>({livemode:false,available:[{currency:'eur',amount:100}]})},balanceSettings:{retrieve:async()=>({payments:{payouts:{schedule:{interval:'manual'}}}})}}
     const adapter=stripeVerificationProvider(adapterMock,config)
     assert.equal((await adapter.check({provider_account_id:'acct_test',provider_bank_id:'ba_test'},b)).status,'verified')
     let transferArgs,payoutArgs
     adapterMock.transfers={create:async(...args)=>{transferArgs=args;return {id:'tr_contract'}}}
     adapterMock.payouts={create:async(...args)=>{payoutArgs=args;return {id:'po_contract',status:'pending'}}}
     await adapter.transfer(row);await adapter.payout(row)
-    assert.equal(transferArgs[0].amount,50);assert.equal(transferArgs[0].currency,'eur')
-    assert.equal(payoutArgs[0].amount,50);assert.equal(payoutArgs[0].currency,'eur');assert.equal(payoutArgs[0].statement_descriptor,'FOYALSTAYS.FR')
+    assert.equal(transferArgs[0].amount,100);assert.equal(transferArgs[0].currency,'eur')
+    assert.equal(payoutArgs[0].amount,100);assert.equal(payoutArgs[0].currency,'eur');assert.equal(payoutArgs[0].statement_descriptor,'FOYALSTAYS.FR')
     assert.equal(payoutArgs[0].destination,row.provider_bank_id)
     assert.equal(payoutArgs[1].stripeAccount,row.provider_account_id)
     assert.notEqual(transferArgs[1].idempotencyKey,payoutArgs[1].idempotencyKey)
-    adapterMock.balance.retrieve=async()=>({livemode:true,available:[]})
+    adapterMock.balance.retrieve=async()=>({livemode:false,available:[]})
     await assert.rejects(adapter.check({},b),error=>error.code==='INSUFFICIENT_FUNDS')
-    adapterMock.balance.retrieve=async()=>({livemode:false,available:[{currency:'eur',amount:100}]})
+    adapterMock.balance.retrieve=async()=>({livemode:true,available:[{currency:'eur',amount:100}]})
     await assert.rejects(adapter.check({},b),error=>error.code==='ENVIRONMENT_MISMATCH')
     adapterMock.accounts.retrieveExternalAccount=async()=>({object:'bank_account',status:'new',currency:'eur',last4:'6789',country:'FR'})
     await assert.rejects(adapter.check({},b),error=>error.code==='BANK_NOT_VERIFIED')
@@ -148,8 +148,8 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const apiMock={...adapterMock,
       accounts:{retrieve:async()=>({payouts_enabled:true,capabilities:{transfers:'active'}}),retrieveExternalAccount:async()=>({object:'bank_account',status:'verified',currency:'eur',last4:'6789',country:'FR'})},
       balance:{retrieve:async()=>({livemode:false,available:[{currency:'eur',amount:100000}]})},
-      transfers:{create:async(data)=>{apiTransfers++;assert.equal(data.amount,50);assert.equal(data.currency,'eur');return {id:`tr_api_${randomUUID()}`}}},
-      payouts:{create:async(data,options)=>{apiPayouts++;assert.equal(data.amount,50);assert.equal(data.currency,'eur');assert.equal(data.statement_descriptor,'FOYALSTAYS.FR');assert.ok(options.stripeAccount.startsWith('acct_'));return {id:`po_api_${randomUUID()}`,status:'pending'}}},
+      transfers:{create:async(data)=>{apiTransfers++;assert.equal(data.amount,100);assert.equal(data.currency,'eur');return {id:`tr_api_${randomUUID()}`}}},
+      payouts:{create:async(data,options)=>{apiPayouts++;assert.equal(data.amount,100);assert.equal(data.currency,'eur');assert.equal(data.statement_descriptor,'FOYALSTAYS.FR');assert.ok(options.stripeAccount.startsWith('acct_'));return {id:`po_api_${randomUUID()}`,status:'pending'}}},
       webhooks:{constructEvent:(_body,signature)=>{
         if(signature!=='valid')throw new Error('invalid signature')
         return {id:'evt_ignored',type:'payout.created',livemode:false,data:{object:{metadata:{}}}}
@@ -167,7 +167,7 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     await bank(approver)
     const payload=await (await request('')).json()
     assert.equal(payload.bank.iban_last4,'6789');assert.ok(!JSON.stringify(payload).includes('test-encrypted'))
-    assert.equal((await request('','POST',{})).status,403)
+    assert.equal((await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0})).status,403)
     assert.equal((await request('/simulate','POST',{outcome:'success'})).status,201)
     assert.equal((await request('/simulate','POST',{outcome:'success'})).status,409)
     assert.equal((await request('/supervision')).status,200)
@@ -197,7 +197,7 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     const hostAccount=await makeUser('host')
     const routes=[['','GET'],['','POST'],['/simulate','POST'],['/reconcile','POST'],['/check','POST'],['/supervision','GET'],[`/permissions/${principalAdmin}`,'PUT'],[testPath,'POST']]
     for(const id of [ordinary,hostAccount,inactiveAdmin,unverifiedAdmin])for(const [path,method] of routes)assert.equal((await request(path,method,method==='GET'?null:{},id)).status,403)
-    assert.equal((await request('','POST',{},principalAdmin)).status,403)
+    assert.equal((await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0},principalAdmin)).status,403)
     assert.equal((await request('/check','POST',{},principalAdmin)).status,409)
     assert.equal((await request('/reconcile','POST',{},principalAdmin)).status,404)
     assert.equal(apiTransfers,0);assert.equal(apiPayouts,0)
@@ -205,23 +205,22 @@ test('payout verification: isolated bank circuit, immutable success, races, fail
     assert.equal((await request(`/permissions/${principalAdmin}`,'PUT',{...permissionInput,bankAccountId:beneficiaryBank.id},adminApprover)).status,409)
     assert.equal((await request(`/permissions/${principalAdmin}`,'PUT',permissionInput,adminApprover)).status,200)
     const eligibleAdmin=await (await request('','GET',null,principalAdmin)).json()
-    assert.equal(eligibleAdmin.canExecute,true)
+    assert.equal(eligibleAdmin.canExecute,false) // Corporate UI never executes Connect.
     assert.equal((await request('','POST',{amount:500},principalAdmin)).status,400)
-    const adminExecution=await request('','POST',{},principalAdmin)
-    assert.equal(adminExecution.status,201)
-    const adminTest=(await adminExecution.json()).test
-    assert.equal(adminTest.amount_cents,50);assert.equal(adminTest.environment,'staging');assert.equal(adminTest.status,'PENDING')
-    assert.equal(apiTransfers,1);assert.equal(apiPayouts,1)
+    const adminExecution=await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0},principalAdmin)
+    assert.equal(adminExecution.status,409)
+    assert.equal((await adminExecution.json()).code,'DIRECT_REQUIRED')
+    assert.equal(apiTransfers,0);assert.equal(apiPayouts,0)
     const ordinaryPayouts=await fetch(`${base}/api/admin/payouts`,{headers:{authorization:`Bearer ${token(approver)}`}})
     assert.equal(ordinaryPayouts.status,200)
     assert.equal((await ordinaryPayouts.json()).capabilities.canExecute,false)
     const ordinaryWrite=await fetch(`${base}/api/admin/payouts`,{method:'POST',headers:{'content-type':'application/json',authorization:`Bearer ${token(approver)}`},body:JSON.stringify({payments:[]})})
     assert.equal(ordinaryWrite.status,503)
     assert.equal((await db.query('SELECT count(*)::int AS count FROM payouts')).rows[0].count,0)
-    assert.equal(apiTransfers,1);assert.equal(apiPayouts,1)
+    assert.equal(apiTransfers,0);assert.equal(apiPayouts,0)
     assert.equal((await db.query('SELECT role FROM users WHERE id=$1',[principalAdmin])).rows[0].role,'admin')
-    assert.equal((await request('','POST',{},principalAdmin)).status,409)
-    assert.equal(apiTransfers,1)
+    assert.equal((await request('','POST',{confirmedAmountCents:100,confirmedFeeCents:0},principalAdmin)).status,409)
+    assert.equal(apiTransfers,0)
     const adminSimulation=await makeUser('admin');await bank(adminSimulation)
     assert.equal((await request('/simulate','POST',{outcome:'success'},adminSimulation)).status,201)
     assert.equal((await request('/simulate','POST',{outcome:'success'},adminSimulation)).status,409)

@@ -1,3 +1,4 @@
+import {registerHostBookings} from './host-bookings.js'
 import 'dotenv/config'
 import express from 'express'
 import helmet from 'helmet'
@@ -14,6 +15,7 @@ import Stripe from 'stripe'
 import { pool } from './db.js'
 import { registerScheduledMessages, runScheduledMessagesOnce } from './scheduled-messages.js'
 import { registerPayouts } from './payouts.js'
+import { registerFinancialRoutes } from './financial-routes.js'
 import { registerCalendarRoutes } from './calendar-routes.js'
 import { startCalendarWorker } from './calendar-sync.js'
 import { availability, blockedPeriods, lockListing } from './calendar-availability.js'
@@ -49,6 +51,7 @@ const googleOAuthClient = process.env.GOOGLE_CLIENT_ID && process.env.GOOGLE_CLI
 const appBaseUrl = process.env.APP_BASE_URL || 'http://localhost:5173'
 let stripe = null
 let payoutVerificationService = null
+let financialReportingService = null
 let payoutVerificationNotice = sendPayoutVerificationNotice
 export function setPayoutVerificationNotifierForTests(sender) {
   if(process.env.NODE_ENV!=='test')throw new Error('Test-only payout notification injection refused')
@@ -263,11 +266,11 @@ export async function completeStripeCheckout(session, dependencies = {}) {
     )
     const { rows: paymentRows } = await client.query(
       `INSERT INTO payment_transactions
-        (reservation_id, amount, currency, provider, provider_payment_id, idempotency_key, status, metadata)
-       VALUES ($1, $2, 'EUR', 'stripe', $3, $4, 'paid', $5::jsonb)
+        (reservation_id, amount, currency, provider, provider_payment_id, idempotency_key, status, metadata,confirmed_at,confirmation_source)
+       VALUES ($1, $2, 'EUR', 'stripe', $3, $4, 'paid', $5::jsonb,now(),'provider_confirmation_received')
        ON CONFLICT (idempotency_key) DO UPDATE
        SET status = 'paid', provider_payment_id = EXCLUDED.provider_payment_id,
-           metadata = EXCLUDED.metadata, updated_at = now()
+           metadata = EXCLUDED.metadata, confirmed_at=COALESCE(payment_transactions.confirmed_at,EXCLUDED.confirmed_at),confirmation_source=COALESCE(payment_transactions.confirmation_source,EXCLUDED.confirmation_source),updated_at = now()
        WHERE payment_transactions.reservation_id = EXCLUDED.reservation_id
          AND payment_transactions.amount = EXCLUDED.amount
          AND payment_transactions.currency = EXCLUDED.currency
@@ -324,6 +327,8 @@ export async function completeStripeCheckout(session, dependencies = {}) {
   }
 
   if (emailData && reservationId) {
+    try {if(financialReportingService)await financialReportingService.reconcileCheckout(session.id)}
+    catch {console.warn('[Finance] Read-only charge reconciliation pending; manual reconciliation required.',{reservationId})}
     const invoiceClient = await paymentPool.connect()
     try {
       await invoiceClient.query('BEGIN')
@@ -394,10 +399,12 @@ app.post('/api/stripe/webhook', express.raw({ type: 'application/json' }), async
   }
 
   if(event.type.startsWith('payout.')) {
+    if(financialReportingService)await financialReportingService.webhook(event)
     try {await payoutVerificationService.webhook(event)}
     catch(error){if(error.status)return res.status(error.status).json({error:error.message,code:error.code});throw error}
     return res.json({received:true})
   }
+  if(financialReportingService)await financialReportingService.webhook(event)
 
   if ((event.type === 'checkout.session.completed' || event.type === 'checkout.session.async_payment_succeeded') && event.data.object.mode === 'setup') {
     await completeStripeSetup(event.data.object, { stripe, pool })
@@ -1375,6 +1382,8 @@ app.get('/api/bookings', requireAuth, asyncRoute(async (req, res) => {
   )
   const bookings = await Promise.all(rows.map(async (row) => {
     const booking = bookingFromRow(row)
+    const snapshot=(await pool.query('SELECT gross_lodging_cents,discounts_cents,cleaning_cents,linen_cents,addons_cents,service_fee_cents,tourist_tax_cents,traveler_total_cents,input FROM reservation_pricing_snapshots WHERE reservation_id=$1',[row.id])).rows[0]
+    booking.paymentBreakdown=snapshot?{lodging:snapshot.gross_lodging_cents,discount:snapshot.discounts_cents,cleaning:snapshot.cleaning_cents,linen:snapshot.linen_cents,addons:snapshot.addons_cents,serviceFee:snapshot.service_fee_cents,touristTax:snapshot.tourist_tax_cents,vat:snapshot.input?.billingVat?.amountCents??null,total:snapshot.traveler_total_cents}:null
     const invoice = (await pool.query("SELECT id,invoice_number FROM billing_invoices WHERE reservation_id=$1 AND invoice_type='final' AND status='issued' ORDER BY created_at DESC LIMIT 1", [row.id])).rows[0]
     if (invoice) {
       const invoiceClient = await pool.connect()
@@ -1655,6 +1664,8 @@ app.post('/api/conversations', requireAuth, validate(conversationSchema), asyncR
 app.get('/api/conversations', requireAuth, asyncRoute(async (req, res) => {
   const { rows } = await pool.query(
     `SELECT c.id, c.reservation_id, c.updated_at, l.title, l.city, l.cover_image_url,
+       host.full_name AS host_name, host.avatar_url AS host_avatar_url,
+       (r.guest_id <> $1) AS is_host_view,
        r.check_in, r.check_out,
        CASE WHEN r.guest_id = $1 THEN host.full_name ELSE guest.full_name END AS contact_name,
        CASE WHEN r.guest_id = $1 THEN host.avatar_url ELSE guest.avatar_url END AS contact_avatar_url,
@@ -1814,14 +1825,16 @@ app.get('/api/listings/:listingId/reviews', validateUuidParam('listingId'), asyn
 }))
 
 const scheduledMessagesTimer = registerScheduledMessages(app, requireAuth, requireSuperhost, asyncRoute, sanitizeMessageHtml)
+registerHostBookings(app,requireAuth,asyncRoute)
 registerPayouts(app, requireAuth, requireSuperhost, asyncRoute)
+financialReportingService = registerFinancialRoutes(app, requireAuth, asyncRoute, {getStripe:()=>stripe})
 registerPricingAdminRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerBillingRoutes(app, requireAuth, requireSuperhost, asyncRoute)
 registerAccountPaymentRoutes(app, requireAuth, asyncRoute, () => stripe)
 registerAccountTaxRoutes(app, requireAuth, asyncRoute)
-payoutVerificationService = registerPayoutVerification(app, requireAuth, requireSuperhost, asyncRoute, {getStripe:()=>stripe,notify:async(userId,simulated)=>{
+payoutVerificationService = registerPayoutVerification(app, requireAuth, requireSuperhost, asyncRoute, {getStripe:()=>stripe,notify:async(userId,simulated,amountCents)=>{
   const user=(await pool.query('SELECT email FROM users WHERE id=$1',[userId])).rows[0]
-  return user ? payoutVerificationNotice({to:user.email,simulated}) : false
+  return user ? payoutVerificationNotice({to:user.email,simulated,amountCents}) : false
 }})
 registerInvoiceAccessRoute(app, asyncRoute)
 registerCalendarRoutes(app, requireAuth, asyncRoute)

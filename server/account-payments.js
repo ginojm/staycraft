@@ -77,8 +77,8 @@ export function registerAccountPaymentRoutes(app, auth, route, getStripe) {
         COALESCE(json_agg(json_build_object('id',pr.id,'amount',pr.amount,'status',pr.status,'reason',pr.reason) ORDER BY pr.created_at) FILTER (WHERE pr.id IS NOT NULL),'[]') AS refunds
         FROM payment_transactions p JOIN reservations r ON r.id=p.reservation_id JOIN listings l ON l.id=r.listing_id
         LEFT JOIN payment_refunds pr ON pr.payment_id=p.id WHERE r.guest_id=$1 GROUP BY p.id,r.check_in,r.check_out,l.title ORDER BY p.created_at DESC LIMIT 100`, [req.userId]),
-      pool.query(`SELECT p.id,p.paid_on AS date,p.amount,p.reference,p.status,l.title FROM payouts p JOIN listings l ON l.id=p.listing_id WHERE l.host_id=$1
-        UNION ALL SELECT s.id,s.period_end AS date,s.variable_rent_cents / 100.0 AS amount,('releve-' || s.id::text) AS reference,s.status,li.title
+      pool.query(`SELECT v.id,v.received_on AS date,v.amount_cents / 100.0 AS amount,v.bank_reference AS reference,'paid' AS status,l.title FROM financial_payout_reconciliations v JOIN reservations r ON r.id=v.reservation_id JOIN listings l ON l.id=r.listing_id WHERE v.owner_id=$1
+        UNION ALL SELECT s.id,s.period_end AS date,s.variable_rent_cents / 100.0 AS amount,('releve-' || s.id::text) AS reference,'statement_not_payment' AS status,li.title
         FROM owner_revenue_statements s JOIN commercial_leases cl ON cl.id=s.lease_id JOIN listings li ON li.id=cl.listing_id WHERE s.owner_id=$1 ORDER BY date DESC LIMIT 100`, [req.userId]),
       pool.query("SELECT * FROM account_payout_methods WHERE user_id=$1 AND status='active' ORDER BY is_default DESC, created_at DESC", [req.userId]),
     ])

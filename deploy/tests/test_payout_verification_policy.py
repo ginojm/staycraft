@@ -30,7 +30,7 @@ class PayoutDeploymentPolicyTests(unittest.TestCase):
         self.policy.write_text('\n'.join(key + '=' + value for key, value in {**policy.DEFAULTS, **changes}.items()) + '\n', encoding='utf-8')
 
     def enable(self):
-        self.write_policy(ENABLE_PAYOUT_TEST='true', PAYOUT_TEST_OWN_FUNDS_APPROVED='true', PAYOUT_TEST_BUDGET_CENTS='100', PAYOUT_TEST_MAX_FEE_CENTS='5', PAYOUT_TEST_APPROVER_IDS='00000000-0000-4000-8000-000000000001')
+        self.write_policy(ENABLE_PAYOUT_TEST='true', PAYOUT_TEST_OWN_FUNDS_APPROVED='true', PAYOUT_TEST_BUDGET_CENTS='200', PAYOUT_TEST_MAX_FEE_CENTS='5', PAYOUT_TEST_APPROVER_IDS='00000000-0000-4000-8000-000000000001')
 
     def test_initialization_never_activates_or_overwrites(self):
         destination = self.root / 'new-policy.env'
@@ -41,7 +41,7 @@ class PayoutDeploymentPolicyTests(unittest.TestCase):
         self.assertEqual(policy.read_policy(destination)['ENABLE_PAYOUT_TEST'], 'false')
 
     def test_invalid_or_incomplete_policies_fail_closed(self):
-        for changes in [{'ENABLE_PAYOUTS': 'true'}, {'ENABLE_PAYOUT_TEST': 'true'}, {'PAYOUT_TEST_BUDGET_CENTS': '-1'}, {'PAYOUT_TEST_MAX_FEE_CENTS': '1.5'}, {'PAYOUT_TEST_MAX_FEE_CENTS': '9007199254740992'}, {'PAYOUT_TEST_APPROVER_IDS': 'someone@example.invalid'}, {'ENABLE_PAYOUT_TEST': '$(touch bad)'}]:
+        for changes in [{'ENABLE_PAYOUTS': 'true'}, {'ENABLE_PAYOUT_TEST': 'true'}, {'PAYOUT_TEST_BUDGET_CENTS': '-1'}, {'PAYOUT_TEST_MAX_FEE_CENTS': '1.5'}, {'PAYOUT_TEST_MAX_FEE_CENTS': '9007199254740992'}, {'PAYOUT_TEST_APPROVER_IDS': 'someone@example.invalid'}, {'ENABLE_PAYOUT_TEST': '$(touch bad)'}, {'PAYOUT_TEST_FUNDING_ACCOUNT': '${JWT_SECRET}'}]:
             self.write_policy(**changes)
             with self.assertRaises(ValueError):
                 policy.apply_policy(self.production, self.policy)

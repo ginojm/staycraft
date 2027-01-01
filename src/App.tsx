@@ -1,5 +1,8 @@
+import HostBookings from './HostBookings'
+import TripPaymentModal, {type TripPaymentBreakdown} from './TripPaymentModal'
 import { confirmAction } from './ConfirmDialog'
 import ErrorSnackbar from './ErrorSnackbar'
+import ConversationThumbnail from './ConversationThumbnail'
 import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import {
   ArrowRight,
@@ -48,6 +51,7 @@ type Booking = {
   guests: number
   total: number
   status: string
+  paymentBreakdown?: TripPaymentBreakdown | null
   invoiceNumber?: string
   invoiceUrl?: string
   addons: { name: string; price: number; quantity: number; unitType: 'fixed' | 'hour' }[]
@@ -81,6 +85,9 @@ type Conversation = {
   unread: number
   avatar: string
   avatarUrl?: string
+  ownerName?: string
+  ownerAvatarUrl?: string
+  isHostView?: boolean
   messages: ConversationMessage[]
   reservation?: ReservationSummary
 }
@@ -94,6 +101,9 @@ type ApiConversation = {
   check_out: string
   contact_name: string
   contact_avatar_url: string | null
+  host_name?: string
+  host_avatar_url?: string | null
+  is_host_view?: boolean
   guests: number
   total_amount: number
   status: string
@@ -193,6 +203,9 @@ function conversationFromApi(conversation: ApiConversation): Conversation {
     unread: conversation.unread_count,
     avatar: 'linear-gradient(145deg, #b28a37, #50402a)',
     avatarUrl: conversation.contact_avatar_url ?? undefined,
+    ownerName: conversation.host_name,
+    ownerAvatarUrl: conversation.host_avatar_url ?? undefined,
+    isHostView: conversation.is_host_view === true,
     messages: [],
     reservation: {
       id: conversation.reservation_id,
@@ -331,6 +344,8 @@ function App() {
   const [loginOpen, setLoginOpen] = useState(false)
   const [hostOpen, setHostOpen] = useState(false)
   const [manageListingsOpen, setManageListingsOpen] = useState(false)
+  const [selectedTrip,setSelectedTrip]=useState<Booking|null>(null)
+  const [hostBookingsOpen,setHostBookingsOpen]=useState(false)
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [accountSettingsOpen, setAccountSettingsOpen] = useState(false)
   const [confirmationOpen, setConfirmationOpen] = useState(false)
@@ -819,6 +834,7 @@ function App() {
   if (verificationOpen) return <EmailVerification token={verificationToken} sessionToken={token} profile={profile} onVerified={(nextProfile) => { if (nextProfile) setProfile(nextProfile); setVerificationToken(undefined) }} onClose={() => { setVerificationOpen(false); setVerificationToken(undefined) }} />
   if (hostOpen) return <HostListingFlow token={token} profileName={profile?.name} onClose={() => setHostOpen(false)} onPublished={(_listing) => { setProfile((current) => current && current.role === 'user' ? { ...current, role: 'host' } : current); setHostOpen(false); setCategory('Tout'); setFavoritesOnly(false); setView('stays'); setToast('Votre annonce est enregistrée et masquée, en attente de publication par un superhôte.') }} toast={toast} />
   if (accountSettingsOpen && profile) return <AccountSettings token={token} profile={profile} onClose={() => setAccountSettingsOpen(false)} onSaved={(nextProfile) => { setProfile(nextProfile); localStorage.setItem('foyaltoloman:profile', JSON.stringify(nextProfile)) }} />
+  if(hostBookingsOpen&&canManageListings)return <HostBookings token={token} onClose={()=>setHostBookingsOpen(false)}/>
   if (settingsOpen) return <Settings token={token} onClose={() => setSettingsOpen(false)} onManageListings={() => { setSettingsOpen(false); setManageListingsOpen(true) }} />
   if (manageListingsOpen) return <ManageListings token={token} admin={isSuperhost} onClose={() => { setManageListingsOpen(false); void apiRequest<{ listings: Stay[] }>('/listings').then(({ listings }) => setStays(listings)).catch(() => setToast('Impossible d’actualiser les logements.')) }} onCreate={() => { setManageListingsOpen(false); openHost() }} />
   if (canUseCalendars && view === 'calendars') return <Calendars token={token} onClose={() => { setView('stays'); setToast('') }} />
@@ -855,6 +871,7 @@ function App() {
                 <button onClick={openFavorites}>Mes favoris <span>{favorites.length}</span></button>
                 <button onClick={openMessages}>Messages <span>{unreadConversationCount > 0 ? `Reçu · ${unreadConversationCount}` : '0'}</span></button>
                 <div className="menu-divider" />
+                {canManageListings&&<button onClick={()=>{setAccountOpen(false);setHostBookingsOpen(true)}}>Mes réservations</button>}
                 {canManageListings ? <button onClick={openManagedListings}>Gérer mes annonces</button> : <button onClick={() => { setAccountOpen(false); openHost() }}>Devenir hôte</button>}
                 {isSuperhost && <button onClick={() => { setAccountOpen(false); openHost() }}>Créer une annonce</button>}
                 <div className="menu-divider" />
@@ -957,8 +974,9 @@ function App() {
           {view === 'trips' ? (
             bookings.length ? (
               <div className="trip-list">
+                {selectedTrip&&<TripPaymentModal booking={selectedTrip} onClose={()=>setSelectedTrip(null)}/>}
                 {bookings.map((booking) => (
-                  <article className="trip-card" key={booking.id}>
+                  <article className="trip-card" key={booking.id} role="button" tabIndex={0} aria-label={`D?tail du prix : ${booking.title}`} onClick={e=>{if(!(e.target as HTMLElement).closest('a,button'))setSelectedTrip(booking)}} onKeyDown={e=>{if(e.target===e.currentTarget&&(e.key==='Enter'||e.key===' ')){e.preventDefault();setSelectedTrip(booking)}}}>
                     <img src={photoUrl(booking.image, 520)} alt={booking.title} />
                     <div className="trip-info"><span className="trip-status"><Check size={13} /> {booking.status === 'pending' ? 'En attente' : booking.status === 'confirmed' ? 'Confirmée' : booking.status === 'completed' ? 'Terminée' : 'Annulée'}</span><h3>{booking.title}</h3><p>{booking.location}</p><div className="trip-dates"><CalendarDays size={15} /> {formatDate(booking.checkIn)} — {formatDate(booking.checkOut)} <span>·</span> <Users size={15} /> {booking.guests} voyageur{booking.guests > 1 ? 's' : ''}</div>{booking.addons.length > 0 && <p className="trip-addons">Options : {booking.addons.map((addon) => `${addon.name}${addon.unitType === 'hour' ? ` (${addon.quantity} h)` : ''}`).join(' · ')}</p>}</div>
                     <div className="trip-total"><span>Total du séjour</span><strong>{booking.total} €</strong></div>
@@ -1118,16 +1136,16 @@ function MessagesPanel({
           <div className="conversation-list">
             {filteredConversations.length ? filteredConversations.map((conversation) => (
               <button className={`conversation-item ${activeConversationId === conversation.id ? 'active' : ''}`} key={conversation.id} onClick={() => onSelectConversation(conversation.id)}>
-                <span className="conversation-avatar-wrap"><span className="conversation-avatar" style={{ background: conversation.avatar }}>{conversation.avatarUrl ? <img src={conversation.avatarUrl} alt="" /> : conversation.guestInitials}</span><img className="conversation-property-thumb" src={photoUrl(conversation.propertyImage, 120)} alt="" /></span>
-                <span className="conversation-copy"><span className="conversation-topline"><strong>{conversation.guestName}</strong><small>{conversation.time}</small></span><span className="conversation-property">{conversation.property} · {conversation.dates}</span><span className="conversation-preview">{conversation.preview}</span></span>
+                <ConversationThumbnail property={conversation.property} image={conversation.propertyImage} owner={conversation.ownerName} ownerImage={conversation.ownerAvatarUrl} hostView={conversation.isHostView} traveler={conversation.guestName} travelerImage={conversation.avatarUrl}/>
+                <span className="conversation-copy"><span className="conversation-topline"><strong>{conversation.isHostView ? conversation.guestName : conversation.property}</strong><small>{conversation.time}</small></span><span className="conversation-property">{conversation.isHostView ? conversation.property : `Hôte : ${conversation.ownerName || conversation.guestName}`} · {conversation.dates}</span><span className="conversation-preview">{conversation.preview}</span></span>
                 {conversation.unread > 0 && <span className="unread-badge" aria-label={`${conversation.unread} message${conversation.unread > 1 ? 's' : ''} reçu${conversation.unread > 1 ? 's' : ''} non lu${conversation.unread > 1 ? 's' : ''}`}>Reçu <span>{conversation.unread}</span></span>}
               </button>
             )) : <p className="messages-empty">Aucune conversation trouvée.</p>}
           </div>
         </aside>
         {activeConversation ? <section className="conversation-panel">
-          <header className="conversation-header"><span className="conversation-avatar-wrap large"><span className="conversation-avatar large" style={{ background: activeConversation.avatar }}>{activeConversation.avatarUrl ? <img src={activeConversation.avatarUrl} alt="" /> : activeConversation.guestInitials}</span><img className="conversation-property-thumb" src={photoUrl(activeConversation.propertyImage, 120)} alt="" /></span><div><h3>{activeConversation.guestName}</h3><p>{activeConversation.property} · {activeConversation.location}</p></div><button className="conversation-action" aria-label="Voir la réservation"><CalendarDays size={17} /><span>Réservation</span></button></header>
-          <div className="conversation-context"><span>{activeConversation.dates}</span><span>·</span><span>Échange avec votre hôte</span></div>
+          <header className="conversation-header"><ConversationThumbnail large property={activeConversation.property} image={activeConversation.propertyImage} owner={activeConversation.ownerName} ownerImage={activeConversation.ownerAvatarUrl} hostView={activeConversation.isHostView} traveler={activeConversation.guestName} travelerImage={activeConversation.avatarUrl}/><div><h3>{activeConversation.isHostView ? activeConversation.guestName : activeConversation.property}</h3><p>{activeConversation.isHostView ? activeConversation.property : `Hôte : ${activeConversation.ownerName || activeConversation.guestName}`} · {activeConversation.location}</p></div><button className="conversation-action" aria-label="Voir la réservation"><CalendarDays size={17} /><span>Réservation</span></button></header>
+          <div className="conversation-context"><span>{activeConversation.dates}</span><span>·</span><span>{activeConversation.isHostView ? 'Échange avec votre voyageur' : 'Échange avec votre hôte'}</span></div>
           <div className="message-stream">
             <div className="message-day">Aujourd’hui</div>
             {activeConversation.messages.map((message) => {

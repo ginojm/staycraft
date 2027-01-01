@@ -1,4 +1,5 @@
 import { parseBoolean } from './config.js'
+import { verificationAmountCents } from './payout-verification-amount.js'
 
 export function payoutVerificationConfig(env=process.env) {
   const budget=Number(env.PAYOUT_TEST_BUDGET_CENTS || 0)
@@ -11,11 +12,13 @@ export function payoutVerificationConfig(env=process.env) {
     ownFundsApproved:parseBoolean(env.PAYOUT_TEST_OWN_FUNDS_APPROVED,false),
     budgetCents:budget,maxFeeCents:fee,
     approvers:(env.PAYOUT_TEST_APPROVER_IDS||'').split(',').map(value=>value.trim()).filter(Boolean),
+    fundingAccount:env.PAYOUT_TEST_FUNDING_ACCOUNT?.trim()||'',
+    accountingPolicyReference:env.PAYOUT_TEST_ACCOUNTING_POLICY_REFERENCE?.trim()||'',
   }
 }
 export function verificationExecutionAllowed(config) {
   // Dedicated own-funds verification permission, NOT ordinary owner payouts.
   // ENABLE_PAYOUTS remains enforced independently by config.js / payouts.js.
-  return config.enabled&&config.paymentsEnabled&&config.ownFundsApproved&&config.approvers?.length>0&&config.budgetCents>=50+config.maxFeeCents&&
+  return config.enabled&&config.paymentsEnabled&&config.ownFundsApproved&&config.approvers?.length>0&&config.budgetCents>=verificationAmountCents+config.maxFeeCents&&
     ((config.environment==='production'&&config.stripeMode==='live')||(config.environment==='staging'&&config.stripeMode==='test'))
 }

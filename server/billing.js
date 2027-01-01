@@ -3,6 +3,7 @@ import { pool } from './db.js'
 import { attachmentsSchema, prepareAttachments } from './attachments.js'
 import { entitySnapshot, registerLegalEntityRoutes } from './legal-entities.js'
 import { syncLeaseValidations } from './lease-validation.js'
+import { calculateVariableRent } from './contract-rent.js'
 
 const date = z.string().regex(/^\d{4}-\d{2}-\d{2}$/)
 const leaseInput = z.object({ listingId: z.string().uuid(), contractReference: z.string().trim().min(1).max(160), signedOn: date.nullable().optional(), startsOn: date, endsOn: date.nullable().optional(), variableRentBps: z.number().int().min(0).max(10000), rentBase: z.enum(['lodging_excluding_vat', 'lodging_including_vat', 'operating_revenue_excluding_vat', 'operating_revenue_including_vat']), notes: z.string().trim().max(5000).default('') })
@@ -199,7 +200,9 @@ export function registerBillingRoutes(app, auth, admin, route) {
     const created = []
     for (const lease of leases) {
       const totals = (await pool.query(`SELECT COALESCE(sum(CASE WHEN il.category='lodging' THEN il.subtotal_excl_vat_cents ELSE 0 END),0)::int AS lodging, COALESCE(sum(CASE WHEN il.category='annex' THEN il.subtotal_excl_vat_cents ELSE 0 END),0)::int AS annex, COALESCE(sum(il.vat_cents),0)::int AS vat, COALESCE(sum(CASE WHEN il.category='tourist_tax' THEN il.total_cents ELSE 0 END),0)::int AS tourist_tax FROM billing_invoice_lines il JOIN billing_invoices i ON i.id=il.invoice_id JOIN reservations r ON r.id=i.reservation_id WHERE i.status='issued' AND r.listing_id=$1 AND i.issued_at >= $2::date AND i.issued_at < ($3::date + 1)`, [lease.listing_id, input.periodStart, input.periodEnd])).rows[0]
-      const operating = Number(totals.lodging) + Number(totals.annex); const base = lease.rent_base.includes('lodging') ? Number(totals.lodging) : operating; const rent = Math.round(base * Number(lease.variable_rent_bps) / 10000)
+      const operating = Number(totals.lodging) + Number(totals.annex)
+      const vatByCategory=(await pool.query(`SELECT il.category,COALESCE(sum(il.vat_cents),0)::int AS vat FROM billing_invoice_lines il JOIN billing_invoices i ON i.id=il.invoice_id JOIN reservations r ON r.id=i.reservation_id WHERE i.status='issued' AND i.invoice_type<>'credit' AND r.listing_id=$1 AND i.issued_at >= $2::date AND i.issued_at < ($3::date + 1) GROUP BY il.category`,[lease.listing_id,input.periodStart,input.periodEnd])).rows
+      const rent=calculateVariableRent({lodgingHt:Number(totals.lodging),annexHt:Number(totals.annex),lodgingVat:vatByCategory.find(r=>r.category==='lodging')?.vat||0,annexVat:vatByCategory.find(r=>r.category==='annex')?.vat||0},lease)
       const result = await pool.query(`INSERT INTO owner_revenue_statements (owner_id, period_start, period_end, lodging_revenue_excl_vat_cents, annex_revenue_excl_vat_cents, vat_cents, tourist_tax_cents, operating_revenue_excl_vat_cents, variable_rent_cents, lease_id, created_by) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) ON CONFLICT (owner_id, period_start, period_end) DO UPDATE SET lodging_revenue_excl_vat_cents=EXCLUDED.lodging_revenue_excl_vat_cents, annex_revenue_excl_vat_cents=EXCLUDED.annex_revenue_excl_vat_cents, vat_cents=EXCLUDED.vat_cents, tourist_tax_cents=EXCLUDED.tourist_tax_cents, operating_revenue_excl_vat_cents=EXCLUDED.operating_revenue_excl_vat_cents, variable_rent_cents=EXCLUDED.variable_rent_cents, lease_id=EXCLUDED.lease_id RETURNING *`, [lease.owner_id, input.periodStart, input.periodEnd, totals.lodging, totals.annex, totals.vat, totals.tourist_tax, operating, rent, lease.id, req.userId])
       created.push(result.rows[0])
     }

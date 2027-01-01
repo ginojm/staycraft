@@ -23,6 +23,8 @@ DEFAULTS = {
     'PAYOUT_TEST_BUDGET_CENTS': '0',
     'PAYOUT_TEST_MAX_FEE_CENTS': '0',
     'PAYOUT_TEST_APPROVER_IDS': '',
+    'PAYOUT_TEST_FUNDING_ACCOUNT': '',
+    'PAYOUT_TEST_ACCOUNTING_POLICY_REFERENCE': '',
 }
 ASSIGNMENT = re.compile(r'^\s*(?:export\s+)?([A-Za-z_][A-Za-z_0-9]*)\s*=(.*)$')
 MARKER = '# STAYCRAFT PAYOUT VERIFICATION POLICY HOOK'
@@ -78,8 +80,11 @@ def read_policy(path):
     except ValueError:
         raise ValueError('Approvers must be persisted user UUIDs') from None
     policy['PAYOUT_TEST_APPROVER_IDS'] = ','.join(dict.fromkeys(ids))
+    for key in ('PAYOUT_TEST_FUNDING_ACCOUNT', 'PAYOUT_TEST_ACCOUNTING_POLICY_REFERENCE'):
+        if policy[key] and not re.fullmatch(r'[A-Za-z0-9._:/-]{1,160}', policy[key]):
+            raise ValueError('Finance references must be approved identifiers, not shell expressions or secrets')
     if policy['ENABLE_PAYOUT_TEST'] == 'true':
-        if policy['PAYOUT_TEST_OWN_FUNDS_APPROVED'] != 'true' or not ids or int(policy['PAYOUT_TEST_BUDGET_CENTS']) < 50 + int(policy['PAYOUT_TEST_MAX_FEE_CENTS']):
+        if policy['PAYOUT_TEST_OWN_FUNDS_APPROVED'] != 'true' or not ids or int(policy['PAYOUT_TEST_BUDGET_CENTS']) < 100 + int(policy['PAYOUT_TEST_MAX_FEE_CENTS']):
             raise ValueError('Dedicated verification approval, budget and approvers are incomplete')
     return policy
 

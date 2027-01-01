@@ -17,6 +17,46 @@ function ascii(value) {
 }
 
 function escapePdf(value) { return ascii(value).replace(/([\\()])/g, '\\$1') }
+
+// Shared, paginated document writer. Existing invoices retain their renderer.
+export function renderTextPagesPdf(lines,title='FoyalStays') {
+  const wrapped=lines.flatMap(value=>{const words=ascii(value).split(/\s+/).flatMap(word=>word.match(/.{1,85}/g)||['']),out=[];let line='';for(const word of words){if((line+' '+word).length>90&&line){out.push(line);line=''}line+=(line?' ':'')+word}out.push(line);return out})
+  const pages=[];for(let i=0;i<wrapped.length;i+=43)pages.push(wrapped.slice(i,i+43))
+  if(!pages.length)pages.push([])
+  const objects=['<< /Type /Catalog /Pages 2 0 R >>','', '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>']
+  const ids=[]
+  for(const [index,content] of pages.entries()){
+    const id=objects.length+1;ids.push(`${id} 0 R`)
+    const commands=['0.14 0.23 0.33 rg',`BT /F1 19 Tf 42 795 Td (${escapePdf(title)}) Tj ET`,...content.map((v,i)=>`BT /F1 9 Tf 42 ${765-i*16} Td (${escapePdf(v)}) Tj ET`),`BT /F1 8 Tf 42 34 Td (FoyalStays - GINOT-IMMO SAS | ${index+1}/${pages.length}) Tj ET`].join('\n')+'\n'
+    objects.push(`<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 3 0 R >> >> /Contents ${id+1} 0 R >>`,`<< /Length ${Buffer.byteLength(commands,'latin1')} >>\nstream\n${commands}endstream`)
+  }
+  objects[1]=`<< /Type /Pages /Kids [${ids.join(' ')}] /Count ${pages.length} >>`
+  let pdf='%PDF-1.4\n';const offsets=[0]
+  objects.forEach((v,i)=>{offsets.push(Buffer.byteLength(pdf,'latin1'));pdf+=`${i+1} 0 obj\n${v}\nendobj\n`})
+  const start=Buffer.byteLength(pdf,'latin1')
+  pdf+=`xref\n0 ${objects.length+1}\n0000000000 65535 f \n${offsets.slice(1).map(v=>String(v).padStart(10,'0')+' 00000 n \n').join('')}trailer\n<< /Size ${objects.length+1} /Root 1 0 R >>\nstartxref\n${start}\n%%EOF\n`
+  return Buffer.from(pdf,'latin1')
+}
+
+export function renderMonthlyInvoicePdf(invoice,lines){
+  const issuer=invoice.issuer_snapshot,customer=invoice.customer_snapshot,money=n=>(Number(n)/100).toFixed(2)+' EUR'
+  const taxGroups=new Map()
+  for(const l of lines)taxGroups.set(l.vat_rate_bps,(taxGroups.get(l.vat_rate_bps)||0)+l.vat_cents)
+  return renderTextPagesPdf([
+    `FACTURE ${invoice.invoice_number} | Emise le ${new Date(invoice.issued_at).toLocaleDateString('fr-FR')}`,
+    `${issuer.legalName} ${issuer.legalForm||''} - Enseigne ${issuer.tradingName||'FoyalStays'}`,
+    `${issuer.addressLine} - ${issuer.postalCode} ${issuer.city}`,
+    `SIREN / RCS : ${issuer.registrationNumber} | TVA intracommunautaire : ${issuer.vatNumber||'Non renseignee'}`,
+    issuer.shareCapital?`Capital social : ${issuer.shareCapital}`:'',
+    issuer.siret?`SIRET : ${issuer.siret}`:'',issuer.rcs?`RCS : ${issuer.rcs}`:'',
+    `DESTINATAIRE : ${customer.name} | ${customer.email||''}`,customer.address||'',
+    `PERIODE : ${customer.billingPeriod||''}`,'COMMISSIONS CONTRACTUELLES - PAS DE REFACTURATION DU SEJOUR VOYAGEUR',
+    ...lines.flatMap(l=>[l.description,`HT ${money(l.subtotal_excl_vat_cents)} | TVA ${l.vat_rate_bps/100} % : ${money(l.vat_cents)} | TTC ${money(l.total_cents)}`]),
+    `TOTAL HT : ${money(invoice.subtotal_excl_vat_cents)}`,...[...taxGroups].map(([rate,vat])=>`TVA ${rate/100} % : ${money(vat)}`),`TOTAL TTC : ${money(invoice.total_cents)}`,
+    issuer.legalMentions||issuer.legalNotices||'',issuer.paymentTerms||'',
+    'Cette facture correspond uniquement aux prestations et commissions contractuelles listees. Elle ne constitue pas un ordre de virement.'
+  ],'FoyalStays | Facture mensuelle')
+}
 function text(commands, value, x, y, size = 10, bold = false) { commands.push(`BT /${bold ? 'F2' : 'F1'} ${size} Tf ${x} ${y} Td (${escapePdf(value)}) Tj ET`) }
 function line(commands, x1, y1, x2, y2, color = '0.82 0.85 0.88') { commands.push(`${color} RG 0.7 w ${x1} ${y1} m ${x2} ${y2} l S`) }
 function dateLabel(value) {
@@ -28,6 +68,7 @@ function dateLabel(value) {
 }
 
 export function renderInvoicePdf({ invoice, lines, reservation }) {
+  if(invoice.customer_snapshot?.billingPeriod)return renderMonthlyInvoicePdf(invoice,lines)
   const commands = []
   commands.push('0.14 0.23 0.33 rg')
   text(commands, invoice.issuer_snapshot?.tradingName || 'FoyalStays', '48', '790', 22, true)

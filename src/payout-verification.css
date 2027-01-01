@@ -2,3 +2,10 @@
 .payout-verification-details div { min-width: 0; }
 .payout-verification-details dt { color: #717171; font-size: 12px; margin-bottom: 5px; }
 .payout-verification-details dd { margin: 0; font-size: 14px; overflow-wrap: anywhere; }
+.bank-verification-progress { display: grid; grid-template-columns: repeat(auto-fit,minmax(170px,1fr)); gap: 12px; padding: 0; list-style: none; }
+.bank-verification-progress li { display: flex; align-items: center; gap: 8px; padding: 12px; border: 1px solid #ddd; border-radius: 10px; color: #717171; font-size: 13px; }
+.bank-verification-progress li.complete { background: #edf6f1; color: #216647; border-color: #c9e4d5; }
+.payout-verification-simple .pricing-card-title { align-items: flex-start; flex-wrap: wrap; }
+.payout-verification-simple .tax-rule-status { white-space: normal; }
+.payout-verification-simple .tax-rule-status svg { flex-shrink: 0; }
+.payout-verification-simple .button-dark { max-width: 100%; white-space: normal; }

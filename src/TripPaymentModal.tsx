@@ -1,0 +1,12 @@
+import {useEffect,useRef} from 'react'
+import {createPortal} from 'react-dom'
+import './trip-payment.css'
+export type TripPaymentBreakdown={lodging:number;discount:number;cleaning:number;linen:number;addons:number;serviceFee:number;touristTax:number;vat:number|null;total:number}
+export default function TripPaymentModal({booking,onClose}:{booking:{title:string;checkIn:string;checkOut:string;total:number;invoiceUrl?:string;paymentBreakdown?:TripPaymentBreakdown|null};onClose:()=>void}){
+ const dialog=useRef<HTMLDialogElement>(null)
+ useEffect(()=>{dialog.current?.showModal()},[])
+ const b=booking.paymentBreakdown,nights=Math.round((Date.parse(booking.checkOut.slice(0,10))-Date.parse(booking.checkIn.slice(0,10)))/86400000)
+ const money=(c:number)=>(c/100).toLocaleString('fr-FR',{style:'currency',currency:'EUR'})
+ const lines=b?[[`${nights} nuitée${nights>1?'s':''} · hébergement`,b.lodging],['Réductions',-b.discount],['Frais de ménage',b.cleaning],['Frais de linge',b.linen],['Prestations supplémentaires',b.addons],['Frais de service voyageur',b.serviceFee],['TVA',b.vat],['Taxe de séjour',b.touristTax]] as const:[]
+ return createPortal(<dialog className="trip-payment-modal" ref={dialog} onCancel={e=>{e.preventDefault();onClose()}} onClick={e=>{if(e.target===dialog.current)onClose()}} aria-labelledby="trip-payment-title"><header><h2 id="trip-payment-title">Détail du voyage</h2><button onClick={onClose} aria-label="Fermer le détail du paiement">×</button></header><div className="trip-payment-body"><div className="trip-payment-tab" role="tablist" aria-label="Détail du prix"><button role="tab" aria-selected="true">Ce que je paie</button></div><p>{booking.title}</p><strong className="trip-payment-amount">{money(b?.total??Math.round(booking.total*100))}</strong>{lines.filter(([,v])=>v!==null&&v!==0).map(([label,v])=><div className="trip-payment-line" key={label}><span>{label}</span><b>{money(v!)}</b></div>)}{(!b||b.vat===null)&&<p>Le détail fiscal historique n’est pas disponible intégralement. Aucun montant n’a été recalculé.</p>}<div className="trip-payment-line trip-payment-total"><b>Total de la réservation (EUR)</b><b>{money(b?.total??Math.round(booking.total*100))}</b></div><small>Montants enregistrés à la réservation. Ce récapitulatif ne constitue pas une confirmation d’encaissement.</small>{booking.invoiceUrl&&<a href={booking.invoiceUrl} target="_blank" rel="noreferrer">Consulter ma facture PDF</a>}</div></dialog>,document.body)
+}

@@ -1,4 +1,5 @@
 import { selectTouristTaxRule, fiscalDateColumns } from './tourist-tax.js'
+import { attachFinancialContext } from './financial-allocation.js'
 const DAY_MS = 86_400_000
 
 export const DEFAULT_COMMISSION_BASES = Object.freeze({
@@ -193,15 +194,16 @@ export async function calculatePricingQuote(client, input) {
   if (input.requestedAddons.some((item) => !availableIds.has(String(item.id)))) throw Object.assign(new Error('Une option sélectionnée n’est plus disponible.'), { statusCode: 400 })
   const entity = (await client.query('SELECT vat_regime, vat_default_rate_bps FROM billing_legal_entity_versions WHERE valid_from <= CURRENT_DATE AND (valid_to IS NULL OR valid_to >= CURRENT_DATE) ORDER BY valid_from DESC, version_no DESC LIMIT 1')).rows[0]
   const billingVatRateBps = entity?.vat_regime === 'normal' ? Number(entity.vat_default_rate_bps) : 0
-  return calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxRules, taxProfile, ...input, billingVatRateBps })
+  return attachFinancialContext(client,calculateQuote({ listing, rules: rules.rows, addons: addons.rows, services: services.rows, commissionPolicy: policy.rows[0], platformSettings: platform.rows[0], taxRule, taxRules, taxProfile, ...input, billingVatRateBps }),listing)
 }
 
 export async function persistPricingSnapshot(client, reservationId, quote) {
   const totals = quote.totals
-  await client.query(`INSERT INTO reservation_pricing_snapshots
+  const inserted=await client.query(`INSERT INTO reservation_pricing_snapshots
     (reservation_id, currency, input, nightly_breakdown, gross_lodging_cents, discounts_cents, addons_cents, cleaning_cents, linen_cents, service_fee_cents, tourist_tax_cents, host_commission_cents, traveler_total_cents, host_net_cents, tax_rule_id)
     VALUES ($1,$2,$3::jsonb,$4::jsonb,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
-    ON CONFLICT (reservation_id) DO NOTHING`, [reservationId, quote.currency, JSON.stringify(quote.input), JSON.stringify(quote.nightlyBreakdown), totals.grossLodgingCents, totals.discountsCents, totals.addonsCents, totals.cleaningCents, totals.linenCents, totals.serviceFeeCents, totals.touristTaxCents, totals.hostCommissionCents, totals.travelerTotalCents, totals.hostNetCents, quote.taxRuleId])
+    ON CONFLICT (reservation_id) DO NOTHING RETURNING reservation_id`, [reservationId, quote.currency, JSON.stringify(quote.input), JSON.stringify(quote.nightlyBreakdown), totals.grossLodgingCents, totals.discountsCents, totals.addonsCents, totals.cleaningCents, totals.linenCents, totals.serviceFeeCents, totals.touristTaxCents, totals.hostCommissionCents, totals.travelerTotalCents, totals.hostNetCents, quote.taxRuleId])
+  if(inserted.rowCount&&quote.input?.financialAllocation){const a=quote.input.financialAllocation;await client.query('INSERT INTO reservation_financial_allocations(reservation_id,owner_id,contract_version_id,snapshot) VALUES($1,$2,$3,$4) ON CONFLICT DO NOTHING',[reservationId,a.ownerId,a.contractVersionId,a])}
 }
 
 export async function recordPricingTransactions(client, reservationId, quote, providerPaymentId = null) {

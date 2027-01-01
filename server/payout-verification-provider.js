@@ -1,4 +1,5 @@
 const fail=(code,message)=>{throw Object.assign(new Error(message),{code,status:409,precheck:true})}
+import { verificationAmountCents } from './payout-verification-amount.js'
 export const isDirectPayout=row=>row?.payout_mode==='STRIPE_DIRECT'
 const identity=value=>String(value||'').normalize('NFD').replace(/[\u0300-\u036f]/g,'').toUpperCase().replace(/[^A-Z0-9]/g,'')
 export function stripeVerificationProvider(stripe,config) {
@@ -38,7 +39,7 @@ export function stripeVerificationProvider(stripe,config) {
       const platform=await stripe.balance.retrieve()
       if(platform.livemode!==(config.environment==='production'))fail('ENVIRONMENT_MISMATCH','Environnement Stripe incompatible.')
       const available=platform.available.filter(item=>item.currency==='eur').reduce((sum,item)=>sum+item.amount,0)
-      if(available<50+config.maxFeeCents)fail('INSUFFICIENT_FUNDS','Solde EUR disponible insuffisant pour le montant et la réserve de frais autorisée.')
+      if(available<(permission.amount_cents??verificationAmountCents)+config.maxFeeCents)fail('INSUFFICIENT_FUNDS','Solde EUR disponible insuffisant pour le montant et la réserve de frais autorisée.')
       // Manual payouts are required: automatic payouts could sweep the transferred funds.
       if(!direct) {
         const settings=await stripe.balanceSettings.retrieve({}, {stripeAccount:permission.provider_account_id})
@@ -46,8 +47,8 @@ export function stripeVerificationProvider(stripe,config) {
       }
       return {bankName:external.bank_name||null,status:external.status,bankFingerprint:external.fingerprint||null,accountName:account.company?.name||account.business_profile?.name||null}
     },
-    transfer(test) { if(isDirectPayout(test))fail('DIRECT_TRANSFER_FORBIDDEN','Aucun Transfer ne doit précéder un versement direct.');return stripe.transfers.create({amount:50,currency:'eur',destination:test.provider_account_id,transfer_group:`payout-verification-${test.id}`,metadata:{payoutVerificationId:test.id},description:'GINOT-IMMO SAS — vérification bancaire'},{idempotencyKey:`${test.idempotency_key}:transfer`,maxNetworkRetries:0}) },
-    payout(test) { if(!test.provider_bank_id)fail('DESTINATION_REQUIRED','Aucune destination bancaire explicite n’est rattachée.');return stripe.payouts.create({amount:50,currency:'eur',destination:test.provider_bank_id,method:'standard',statement_descriptor:'FOYALSTAYS.FR',metadata:{payoutVerificationId:test.id},description:'Vérification bancaire GINOT-IMMO SAS'},{...requestOptions(test),idempotencyKey:`${test.idempotency_key}:payout`,maxNetworkRetries:0}) },
+    transfer(test) { if(isDirectPayout(test))fail('DIRECT_TRANSFER_FORBIDDEN','Aucun Transfer ne doit précéder un versement direct.');return stripe.transfers.create({amount:test.amount_cents??verificationAmountCents,currency:'eur',destination:test.provider_account_id,transfer_group:`payout-verification-${test.id}`,metadata:{payoutVerificationId:test.id},description:'GINOT-IMMO SAS — vérification bancaire'},{idempotencyKey:`${test.idempotency_key}:transfer`,maxNetworkRetries:0}) },
+    payout(test) { if(!test.provider_bank_id)fail('DESTINATION_REQUIRED','Aucune destination bancaire explicite n’est rattachée.');return stripe.payouts.create({amount:test.amount_cents??verificationAmountCents,currency:'eur',destination:test.provider_bank_id,method:'standard',statement_descriptor:'FOYALSTAYS.FR',metadata:{payoutVerificationId:test.id},description:'Vérification bancaire GINOT-IMMO SAS'},{...requestOptions(test),idempotencyKey:`${test.idempotency_key}:payout`,maxNetworkRetries:0}) },
     async retrieve(test) {await assertScope(test);return stripe.payouts.retrieve(test.provider_payout_id,{expand:['balance_transaction']},requestOptions(test))},
     async find(test) {
       const result=[]
